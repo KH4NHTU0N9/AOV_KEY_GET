@@ -32,16 +32,22 @@
         box.innerHTML = `<p class="err">Thiếu token xác thực trong URL.</p>`;
         return;
       }
+      const escHtml = (val) => String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
       try {
         const r = await fetch(`/api/v1/claim?token=${encodeURIComponent(token)}`, { method: "POST" });
         const res = await r.json();
         if (!r.ok) {
-          box.innerHTML = `<p class="err">${res.detail || "Không thể nhận key."}</p>`;
+          box.innerHTML = `<p class="err">${escHtml(res.detail || "Không thể nhận key.")}</p>`;
           return;
         }
         box.innerHTML = `
-          <p class="meta">Xác thực thành công • Thời hạn: <b>${res.duration_hours} giờ</b> • 1 thiết bị</p>
-          <div class="key-box" id="keyText">${res.license_key}</div>
+          <p class="meta">Xác thực thành công • Thời hạn: <b>${Number(res.duration_hours)} giờ</b> • 1 thiết bị</p>
+          <div class="key-box" id="keyText">${escHtml(res.license_key)}</div>
           <button class="btn" id="copyBtn">COPY KEY</button>
           <p class="meta" style="margin-top:12px;">Mở game KT AOV (iOS / Android) và dán key để kích hoạt.</p>
         `;

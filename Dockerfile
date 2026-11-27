@@ -8,4 +8,4 @@ COPY backend/ ./backend/
 ENV GATE_DATA_DIR=/app/data
 EXPOSE 8010
 
-CMD ["uvicorn", "app:app", "--app-dir", "backend", "--host", "0.0.0.0", "--port", "8010"]
+CMD ["uvicorn", "app:app", "--app-dir", "backend", "--host", "0.0.0.0", "--port", "8010", "--proxy-headers"]

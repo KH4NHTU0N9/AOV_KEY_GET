@@ -13,6 +13,8 @@ os.environ["DEMO_MIN_WAIT_SECONDS"] = "2"
 os.environ["RATE_WINDOW_SECONDS"] = "3600"
 os.environ["MAX_SESSIONS_PER_IP"] = "10"
 os.environ["MAX_KEYS_PER_IP"] = "5"
+os.environ["KEYAUTH_URL"] = ""
+os.environ["KEYAUTH_ADMIN_TOKEN"] = ""
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app as gate_app  # noqa: E402
@@ -100,3 +102,25 @@ def test_bot_user_agent_blocked():
         },
     )
     assert r.status_code == 403
+
+
+def test_math_challenge_cannot_be_replayed_and_templates_escape():
+    ch = client.get("/api/v1/challenge", headers=HEADERS).json()
+    ans = _solve_math(ch["question"])
+    payload = {
+        "code": "replay-test-1",
+        "challenge_id": ch["challenge_id"],
+        "challenge_answer": ans,
+        "challenge_sig": ch["challenge_sig"],
+    }
+    first = client.post("/api/v1/sessions", headers=HEADERS, json=payload)
+    assert first.status_code == 200
+
+    # Reusing the exact same solved math challenge must be blocked
+    second = client.post("/api/v1/sessions", headers=HEADERS, json=payload)
+    assert second.status_code == 403
+
+    static_dir = Path(__file__).resolve().parents[1] / "static"
+    for fname in ("admin.html", "unlock.html"):
+        html = (static_dir / fname).read_text(encoding="utf-8")
+        assert "escHtml(" in html

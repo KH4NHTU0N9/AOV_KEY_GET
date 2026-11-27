@@ -56,6 +56,12 @@
     </div>
   </div>
   <script>
+    const escHtml = (val) => String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
     const fmt = (ts) => new Date(ts * 1000).toLocaleString();
     async function load() {
       const token = document.getElementById("tok").value.trim();
@@ -66,26 +72,26 @@
       document.getElementById("cfgInfo").textContent =
         `Provider: ${d.ad_provider} | KeyAuth Sync: ${d.keyauth_connected ? "ON" : "OFF"} | Turnstile: ${d.turnstile_enabled ? "ON" : "Math"}`;
       document.getElementById("statsGrid").innerHTML = `
-        <div class="stat"><span>Phiên tạo link</span><b>${d.sessions_total}</b></div>
-        <div class="stat"><span>Vượt thành công</span><b>${d.claimed_total}</b></div>
-        <div class="stat"><span>Chặn Anti-Bot</span><b style="color:#ef4444">${d.blocked_total}</b></div>
-        <div class="stat"><span>Thời hạn Key</span><b>${d.key_duration_hours}h</b></div>
+        <div class="stat"><span>Phiên tạo link</span><b>${Number(d.sessions_total)}</b></div>
+        <div class="stat"><span>Vượt thành công</span><b>${Number(d.claimed_total)}</b></div>
+        <div class="stat"><span>Chặn Anti-Bot</span><b style="color:#ef4444">${Number(d.blocked_total)}</b></div>
+        <div class="stat"><span>Thời hạn Key</span><b>${Number(d.key_duration_hours)}h</b></div>
       `;
       document.getElementById("keysBody").innerHTML = d.keys.map(k => `
         <tr>
-          <td style="font-family:monospace; color:#38bdf8">${k.license_key}</td>
-          <td>${k.client_code}</td>
-          <td>${k.provider}</td>
+          <td style="font-family:monospace; color:#38bdf8">${escHtml(k.license_key)}</td>
+          <td>${escHtml(k.client_code)}</td>
+          <td>${escHtml(k.provider)}</td>
           <td>${k.synced_keyauth ? "Synced" : "Standalone"}</td>
-          <td>${fmt(k.created_at)}</td>
+          <td>${escHtml(fmt(k.created_at))}</td>
         </tr>`).join("");
       document.getElementById("logsBody").innerHTML = d.logs.map(l => `
         <tr>
-          <td>${fmt(l.created_at)}</td>
-          <td>${l.event}</td>
-          <td style="color:${l.status === 'ok' ? '#22c55e' : '#ef4444'}">${l.status}</td>
-          <td>${l.client_code || "-"}</td>
-          <td>${l.detail || ""}</td>
+          <td>${escHtml(fmt(l.created_at))}</td>
+          <td>${escHtml(l.event)}</td>
+          <td style="color:${l.status === 'ok' ? '#22c55e' : '#ef4444'}">${escHtml(l.status)}</td>
+          <td>${escHtml(l.client_code || "-")}</td>
+          <td>${escHtml(l.detail || "")}</td>
         </tr>`).join("");
     }
     document.getElementById("tok").value = localStorage.getItem("getkey_admin_tok") || "";

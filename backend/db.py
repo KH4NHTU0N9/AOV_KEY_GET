@@ -96,6 +96,11 @@ class GateDatabase:
                 detail TEXT,
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS used_challenges (
+                cid TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            );
             """
         )
         self.conn.commit()
@@ -189,6 +194,42 @@ class GateDatabase:
     def get_session_by_id(self, session_id: str) -> Optional[Dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM ad_sessions WHERE id = ?", (session_id,)).fetchone()
         return dict(row) if row else None
+
+    def consume_challenge_atomic(self, cid: str, expires_at: int) -> bool:
+        now = int(time.time())
+        self.conn.execute("DELETE FROM used_challenges WHERE expires_at < ?", (now,))
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO used_challenges (cid, expires_at) VALUES (?, ?)",
+            (cid, expires_at),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def reserve_claim_atomic(self, session_id: str, now: int) -> bool:
+        cur = self.conn.execute(
+            """
+            UPDATE ad_sessions
+            SET claimed_at = ?, issued_key = '__PENDING__'
+            WHERE id = ? AND claimed_at IS NULL AND expires_at >= ?
+            """,
+            (now, session_id, now),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def finalize_claim(self, session_id: str, issued_key: str) -> None:
+        self.conn.execute(
+            "UPDATE ad_sessions SET issued_key = ? WHERE id = ? AND issued_key = '__PENDING__'",
+            (issued_key, session_id),
+        )
+        self.conn.commit()
+
+    def release_claim(self, session_id: str) -> None:
+        self.conn.execute(
+            "UPDATE ad_sessions SET claimed_at = NULL, issued_key = NULL WHERE id = ? AND issued_key = '__PENDING__'",
+            (session_id,),
+        )
+        self.conn.commit()
 
     def mark_claimed_atomic(self, session_id: str, issued_key: str) -> bool:
         now = int(time.time())

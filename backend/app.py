@@ -48,6 +48,8 @@ MAX_KEYS_PER_IP = int(os.getenv("MAX_KEYS_PER_IP", "4"))
 DEFAULT_KEY_HOURS = int(os.getenv("FREE_KEY_DURATION_HOURS", "24"))
 DEFAULT_KEY_PREFIX = os.getenv("FREE_KEY_PREFIX", "KTAOVFREE")
 STRICT_IP_MATCH = os.getenv("STRICT_IP_MATCH", "false").lower() == "true"
+TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").lower() == "true"
+BIND_CODE_ON_CREATE = os.getenv("BIND_CODE_ON_CREATE", "false").lower() == "true"
 
 print(f"[KT AOV GetKey] Admin Token: {db.admin_token}")
 print(f"[KT AOV GetKey] Ad Provider: {os.getenv('AD_PROVIDER', 'demo')}")
@@ -62,9 +64,10 @@ class CreateSessionRequest(BaseModel):
 
 
 def get_client_ip(request: Request) -> str:
-    fwd = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for") or ""
-    if fwd:
-        return fwd.split(",")[0].strip()
+    if TRUST_PROXY_HEADERS:
+        fwd = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for") or ""
+        if fwd:
+            return fwd.split(",")[0].strip()
     return request.client.host if request.client else "127.0.0.1"
 
 
@@ -80,16 +83,19 @@ def _sign_challenge(cid: str, expected_ans: str, ts: int) -> str:
 
 def _verify_builtin_challenge(cid: str, ans: str, sig: str) -> bool:
     parts = sig.split(":")
-    if len(parts) != 2:
+    if len(parts) != 2 or not cid:
         return False
     try:
         ts = int(parts[0])
     except ValueError:
         return False
-    if abs(int(time.time()) - ts) > 600:
+    now = int(time.time())
+    if abs(now - ts) > 600:
         return False
     expected_sig = _sign_challenge(cid, ans.strip(), ts)
-    return hmac.compare_digest(parts[1], expected_sig)
+    if not hmac.compare_digest(parts[1], expected_sig):
+        return False
+    return db.consume_challenge_atomic(cid, ts + 600)
 
 
 def _verify_turnstile(token: str, ip: str) -> bool:
@@ -113,19 +119,22 @@ def _mint_license_key(client_code: str) -> tuple[str, bool]:
     keyauth_url = os.getenv("KEYAUTH_URL", "").strip().rstrip("/")
     keyauth_token = os.getenv("KEYAUTH_ADMIN_TOKEN", "").strip()
     if keyauth_url and keyauth_token:
+        payload = {
+            "count": 1,
+            "prefix": DEFAULT_KEY_PREFIX,
+            "duration_hours": DEFAULT_KEY_HOURS,
+            "max_devices": 1,
+            "note": f"Free GetKey code={client_code[:40]}",
+            "activate_on_first_use": True,
+        }
+        if BIND_CODE_ON_CREATE and len(client_code.strip()) >= 8:
+            payload["initial_device_id"] = client_code.strip()[:128]
         try:
             with httpx.Client(timeout=10.0) as client:
                 r = client.post(
                     f"{keyauth_url}/api/admin/keys",
                     headers={"X-ADMIN-TOKEN": keyauth_token},
-                    json={
-                        "count": 1,
-                        "prefix": DEFAULT_KEY_PREFIX,
-                        "duration_hours": DEFAULT_KEY_HOURS,
-                        "max_devices": 1,
-                        "note": f"Free GetKey code={client_code[:40]}",
-                        "activate_on_first_use": True,
-                    },
+                    json=payload,
                 )
                 r.raise_for_status()
                 created = r.json().get("created") or []
@@ -134,9 +143,10 @@ def _mint_license_key(client_code: str) -> tuple[str, bool]:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"KeyAuth sync failed: {exc}")
 
-    # Standalone fallback key format matching KeyAuth
-    raw = secrets.token_hex(6).upper()
-    return f"{DEFAULT_KEY_PREFIX}-{raw[0:4]}-{raw[4:8]}-{raw[8:12]}", False
+    # Standalone fallback key format matching KeyAuth (unambiguous crockford-like alphabet)
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    segs = ["".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3)]
+    return f"{DEFAULT_KEY_PREFIX}-{'-'.join(segs)}", False
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -258,6 +268,8 @@ def claim_key(token: str = Query(..., min_length=10), request: Request = None):
         raise HTTPException(status_code=410, detail="Liên kết lấy key đã hết hạn, vui lòng tạo lại.")
 
     if sess["claimed_at"] is not None:
+        if sess["issued_key"] == "__PENDING__":
+            raise HTTPException(status_code=409, detail="Yêu cầu nhận key đang được xử lý, vui lòng thử lại sau vài giây.")
         return {
             "ok": True,
             "already_claimed": True,
@@ -279,16 +291,25 @@ def claim_key(token: str = Query(..., min_length=10), request: Request = None):
             detail=f"Phát hiện vượt link quá nhanh ({elapsed}s < {sess['min_wait_sec']}s). Vui lòng đợi thêm {remain}s rồi tải lại trang.",
         )
 
-    license_key, synced = _mint_license_key(sess["client_code"])
-    if not db.mark_claimed_atomic(session_id, license_key):
+    if not db.reserve_claim_atomic(session_id, now):
         latest = db.get_session_by_id(session_id)
-        return {
-            "ok": True,
-            "already_claimed": True,
-            "license_key": latest["issued_key"],
-            "code": latest["client_code"],
-            "duration_hours": DEFAULT_KEY_HOURS,
-        }
+        if latest and latest["issued_key"] and latest["issued_key"] != "__PENDING__":
+            return {
+                "ok": True,
+                "already_claimed": True,
+                "license_key": latest["issued_key"],
+                "code": latest["client_code"],
+                "duration_hours": DEFAULT_KEY_HOURS,
+            }
+        raise HTTPException(status_code=409, detail="Phiên vượt link đang được xử lý hoặc đã hết hạn.")
+
+    try:
+        license_key, synced = _mint_license_key(sess["client_code"])
+    except Exception:
+        db.release_claim(session_id)
+        raise
+
+    db.finalize_claim(session_id, license_key)
 
     issued = db.record_issued_key(
         license_key=license_key,
