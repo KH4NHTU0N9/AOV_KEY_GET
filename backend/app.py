@@ -17,6 +17,22 @@ from db import GateDatabase
 from shorteners import shorten_ad_link
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_env_file(env_path: Path) -> None:
+    """Load key=value pairs from .env without overriding already-set environment variables."""
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_env_file(BASE_DIR.parent / ".env")
+
 DATA_DIR = Path(os.getenv("GATE_DATA_DIR", BASE_DIR / "data"))
 STATIC_DIR = BASE_DIR / "static"
 

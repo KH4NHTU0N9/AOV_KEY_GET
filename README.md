@@ -53,11 +53,12 @@ Bước 4: Cấp License Key (24 giờ / 1 thiết bị)
 
 ---
 
-## 4. Cài đặt & Chạy thử
+## 4. Cách dùng chi tiết
 
-### Chạy trực tiếp bằng Python
+### A. Chạy thử ngay trên máy (chế độ `demo`)
 
 ```bash
+cd aov-key-get
 cp .env.example .env
 python3 -m venv backend/.venv
 source backend/.venv/bin/activate
@@ -66,21 +67,65 @@ pip install -r backend/requirements.txt
 uvicorn app:app --app-dir backend --host 0.0.0.0 --port 8010
 ```
 
-* Trang Get-Key: `http://127.0.0.1:8010/` (hoặc `http://127.0.0.1:8010/get-key/?code=test123`)
-* Trang Admin: `http://127.0.0.1:8010/admin` (token in ra trong log lúc khởi động hoặc lưu ở `backend/data/.admin_token`)
+1. Mở trình duyệt vào `http://127.0.0.1:8010/get-key/?code=test123`.
+2. Giải câu hỏi chống bot rồi bấm **GET KEY**.
+3. Trong hộp thoại **Key link**, bấm **OPEN LINK**.
+4. Chờ `3` giây (`DEMO_MIN_WAIT_SECONDS`), trang `/unlock` tự cấp key dạng `KTAOVFREE-XXXX-XXXX-XXXX` và hiện nút **Copy Key**.
 
-### Kết nối tự động sang `AOV_KEY_SYSTEMS`
+> Hệ thống tự đọc file `.env` ở thư mục gốc khi khởi động (`uvicorn` hoặc Docker).
 
-Trong file `.env`, khai báo địa chỉ server `AOV_KEY_SYSTEMS` và Admin Token tương ứng:
+---
 
-```env
-KEYAUTH_URL=http://127.0.0.1:8000
-KEYAUTH_ADMIN_TOKEN=<ADMIN_TOKEN_CUA_KEY_AUTH_SYSTEM>
-FREE_KEY_DURATION_HOURS=24
-FREE_KEY_PREFIX=KTAOVFREE
-```
+### B. Cấu hình chạy thật (kiếm tiền vượt link + cấp key dùng cho iOS / Android)
 
-Mỗi khi người dùng vượt link thành công, `AOV_KEY_GET` sẽ gọi sang `AOV_KEY_SYSTEMS` để tạo key thật (ký Ed25519 hợp lệ cho cả app iOS & Android APK `KT AOV`).
+Mở file `.env` và điền các mục sau:
+
+1. **Đưa web ra Internet (`PUBLIC_BASE_URL`):**
+   * Chạy qua domain VPS hoặc Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:8010`), rồi gán địa chỉ HTTPS vào:
+     ```env
+     PUBLIC_BASE_URL=https://getkey.yourdomain.com
+     ```
+2. **Gắn API nhà mạng vượt link (`AD_PROVIDER`, `AD_API_TOKEN`):**
+   * Đăng nhập trang YeuMoney / Link4m / LayMa / Traffic1s → lấy API Token → điền vào `.env`:
+     ```env
+     AD_PROVIDER=yeumoney
+     AD_API_TOKEN=TOKEN_CUA_BAN
+     MIN_ELAPSED_SECONDS=15
+     ```
+3. **Bật Cloudflare Turnstile (chống bot thật):**
+   * Tạo widget tại Cloudflare Dashboard → Turnstile, thêm domain của bạn rồi điền:
+     ```env
+     TURNSTILE_SITE_KEY=0x4AAAAAAA...
+     TURNSTILE_SECRET_KEY=0x4AAAAAAA...
+     ```
+   * *(Nếu để trống 2 dòng này, web tự dùng Challenge toán học ký HMAC.)*
+4. **Nối tự động sang `AOV_KEY_SYSTEMS` để cấp key thật cho App:**
+   * Bật server [AOV_KEY_SYSTEMS](https://github.com/KH4NHTU0N9/AOV_KEY_SYSTEMS) (mặc định port `8000`), lấy Admin Token của server đó (`backend/data/.admin_token` bên `AOV_KEY_SYSTEMS`) và điền vào `.env` của `AOV_KEY_GET`:
+     ```env
+     KEYAUTH_URL=http://127.0.0.1:8000
+     KEYAUTH_ADMIN_TOKEN=<ADMIN_TOKEN_CUA_AOV_KEY_SYSTEMS>
+     FREE_KEY_DURATION_HOURS=24
+     FREE_KEY_PREFIX=KTAOVFREE
+     ```
+   * Khi người dùng vượt link xong, `AOV_KEY_GET` tự gọi `POST /api/admin/keys` tạo key thật hạn `24h / 1 thiết bị` có chữ ký Ed25519 hợp lệ cho cả app iOS (`.ipa`) và Android (`.apk`).
+
+---
+
+### C. Cách người chơi lấy Key & nhập vào App KT AOV
+
+1. Mở trình duyệt vào link Get-Key của bạn (ví dụ `https://getkey.yourdomain.com/get-key/?code=<mã_máy>` hoặc vào thẳng `/`).
+2. Nhập mã bất kỳ nếu ô `Code` trống → tick xác minh **Cloudflare Turnstile** → bấm **GET KEY**.
+3. Bấm **OPEN LINK** để qua trang vượt link quảng cáo (YeuMoney / Link4m / ...).
+4. Hoàn tất bước trên trang quảng cáo, trình duyệt tự chuyển về trang `/unlock?token=...` và hiển thị Key miễn phí (`24h / 1 thiết bị`).
+5. Bấm **Copy Key** → mở game **KT AOV** (iOS/Android) → dán key vào ô đăng nhập rồi bấm **Login** (hoặc nút **Dán** trong hộp thoại login).
+
+---
+
+### D. Trang Admin theo dõi & kiểm soát
+
+1. Lấy Admin Token của `AOV_KEY_GET` trong log lúc server khởi động hoặc đọc file `backend/data/.admin_token`.
+2. Mở `http://127.0.0.1:8010/admin` (hoặc `https://getkey.yourdomain.com/admin`), dán Admin Token rồi bấm **Đăng nhập**.
+3. Tại đây xem được: tổng số phiên vượt link, số key đã phát, nhật ký IP/lý do bị chặn bot (`too_fast`, `turnstile_failed`, `invalid_hmac_token`, `ip_key_quota_reached`).
 
 ### Chạy bằng Docker
 
