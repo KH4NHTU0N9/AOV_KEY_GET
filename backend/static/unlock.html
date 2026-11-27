@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KT AOV • Nhận Key Thành Công</title>
+  <style>
+    :root { --bg: #0b1020; --card: #151b30; --border: #2a3454; --accent: #6366f1; --text: #f8fafc; --muted: #94a3b8; --ok: #22c55e; --err: #ef4444; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; min-height: 100vh; background: radial-gradient(circle at top, #182246 0%, var(--bg) 65%); color: var(--text); display: flex; align-items: center; justify-content: center; padding: 24px; }
+    .card { width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 28px 24px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
+    .key-box { background: #0d1324; border: 1px solid var(--accent); border-radius: 12px; padding: 16px; font-family: monospace; font-size: 18px; font-weight: 800; letter-spacing: 0.06em; color: #38bdf8; margin: 16px 0; word-break: break-all; }
+    .btn { width: 100%; padding: 13px; border: none; border-radius: 10px; cursor: pointer; background: linear-gradient(135deg, var(--accent), #4f46e5); color: #fff; font-weight: 700; font-size: 14px; }
+    .btn-ghost { margin-top: 10px; display: inline-block; color: var(--muted); text-decoration: none; font-size: 13px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 14px; }
+    .err { color: var(--err); font-size: 14px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 style="margin:0 0 8px;">KT AOV • License Key</h2>
+    <div id="content">
+      <p class="meta">Đang xác thực phiên vượt link & chống bot...</p>
+    </div>
+    <a class="btn-ghost" href="/">← Quay lại trang Get Key</a>
+  </div>
+  <script>
+    async function claim() {
+      const token = new URLSearchParams(window.location.search).get("token") || "";
+      const box = document.getElementById("content");
+      if (!token) {
+        box.innerHTML = `<p class="err">Thiếu token xác thực trong URL.</p>`;
+        return;
+      }
+      try {
+        const r = await fetch(`/api/v1/claim?token=${encodeURIComponent(token)}`, { method: "POST" });
+        const res = await r.json();
+        if (!r.ok) {
+          box.innerHTML = `<p class="err">${res.detail || "Không thể nhận key."}</p>`;
+          return;
+        }
+        box.innerHTML = `
+          <p class="meta">Xác thực thành công • Thời hạn: <b>${res.duration_hours} giờ</b> • 1 thiết bị</p>
+          <div class="key-box" id="keyText">${res.license_key}</div>
+          <button class="btn" id="copyBtn">COPY KEY</button>
+          <p class="meta" style="margin-top:12px;">Mở game KT AOV (iOS / Android) và dán key để kích hoạt.</p>
+        `;
+        document.getElementById("copyBtn").addEventListener("click", async () => {
+          await navigator.clipboard.writeText(res.license_key);
+          document.getElementById("copyBtn").textContent = "ĐÃ COPY KEY!";
+        });
+      } catch (e) {
+        box.innerHTML = `<p class="err">Lỗi kết nối server.</p>`;
+      }
+    }
+    claim();
+  </script>
+</body>
+</html>

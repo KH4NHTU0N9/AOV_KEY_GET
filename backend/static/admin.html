@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KT AOV • GetKey Admin</title>
+  <style>
+    :root { --bg: #0b1020; --card: #151b30; --border: #2a3454; --accent: #6366f1; --text: #f8fafc; --muted: #94a3b8; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; }
+    .wrap { max-width: 1100px; margin: 0 auto; }
+    .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin-bottom: 18px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+    .stat { background: #0d1324; border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .stat b { font-size: 22px; display: block; margin-top: 4px; color: #38bdf8; }
+    input { background: #0d1324; color: #fff; border: 1px solid var(--border); padding: 10px 12px; border-radius: 8px; width: 320px; }
+    button { background: var(--accent); color: #fff; border: none; padding: 10px 16px; border-radius: 8px; font-weight: 700; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h2 style="margin:0;">KT AOV • GetKey Admin Dashboard</h2>
+        <span style="color:var(--muted); font-size:13px;">Quản lý vượt link quảng cáo, anti-bot & đồng bộ KeyAuth</span>
+      </div>
+      <a href="/" style="color:#818cf8; text-decoration:none; font-size:13px;">← Trang GetKey</a>
+    </div>
+
+    <div class="panel" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      <input id="tok" type="password" placeholder="Nhập GATE_ADMIN_TOKEN..." />
+      <button id="loadBtn">Connect / Refresh</button>
+      <span id="cfgInfo" style="color:var(--muted); font-size:13px;"></span>
+    </div>
+
+    <div class="grid" id="statsGrid"></div>
+
+    <div class="panel">
+      <h3 style="margin-top:0;">Key đã cấp gần đây</h3>
+      <table>
+        <thead><tr><th>Key</th><th>Code / Device</th><th>Provider</th><th>KeyAuth Sync</th><th>Created</th></tr></thead>
+        <tbody id="keysBody"></tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <h3 style="margin-top:0;">Nhật ký Anti-Bot & Vượt Link</h3>
+      <table>
+        <thead><tr><th>Time</th><th>Event</th><th>Status</th><th>Code</th><th>Detail</th></tr></thead>
+        <tbody id="logsBody"></tbody>
+      </table>
+    </div>
+  </div>
+  <script>
+    const fmt = (ts) => new Date(ts * 1000).toLocaleString();
+    async function load() {
+      const token = document.getElementById("tok").value.trim();
+      localStorage.setItem("getkey_admin_tok", token);
+      const r = await fetch("/api/admin/overview", { headers: { "X-ADMIN-TOKEN": token } });
+      if (!r.ok) { alert("Sai admin token"); return; }
+      const d = await r.json();
+      document.getElementById("cfgInfo").textContent =
+        `Provider: ${d.ad_provider} | KeyAuth Sync: ${d.keyauth_connected ? "ON" : "OFF"} | Turnstile: ${d.turnstile_enabled ? "ON" : "Math"}`;
+      document.getElementById("statsGrid").innerHTML = `
+        <div class="stat"><span>Phiên tạo link</span><b>${d.sessions_total}</b></div>
+        <div class="stat"><span>Vượt thành công</span><b>${d.claimed_total}</b></div>
+        <div class="stat"><span>Chặn Anti-Bot</span><b style="color:#ef4444">${d.blocked_total}</b></div>
+        <div class="stat"><span>Thời hạn Key</span><b>${d.key_duration_hours}h</b></div>
+      `;
+      document.getElementById("keysBody").innerHTML = d.keys.map(k => `
+        <tr>
+          <td style="font-family:monospace; color:#38bdf8">${k.license_key}</td>
+          <td>${k.client_code}</td>
+          <td>${k.provider}</td>
+          <td>${k.synced_keyauth ? "Synced" : "Standalone"}</td>
+          <td>${fmt(k.created_at)}</td>
+        </tr>`).join("");
+      document.getElementById("logsBody").innerHTML = d.logs.map(l => `
+        <tr>
+          <td>${fmt(l.created_at)}</td>
+          <td>${l.event}</td>
+          <td style="color:${l.status === 'ok' ? '#22c55e' : '#ef4444'}">${l.status}</td>
+          <td>${l.client_code || "-"}</td>
+          <td>${l.detail || ""}</td>
+        </tr>`).join("");
+    }
+    document.getElementById("tok").value = localStorage.getItem("getkey_admin_tok") || "";
+    document.getElementById("loadBtn").addEventListener("click", load);
+    if (document.getElementById("tok").value) load();
+  </script>
+</body>
+</html>
