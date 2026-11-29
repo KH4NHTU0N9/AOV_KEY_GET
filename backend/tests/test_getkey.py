@@ -133,9 +133,39 @@ def test_math_challenge_cannot_be_replayed_and_templates_escape():
         assert "escHtml(" in html
 
 
-def test_dual_step_link4m_and_step2_flow():
+def _mock_link4m_client(monkeypatch):
+    import shorteners
+    captured_urls = []
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"status": "success", "shortenedUrl": f"https://link4m.net/mock{len(captured_urls)}"}
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url):
+            captured_urls.append(url)
+            return _FakeResp()
+
+    monkeypatch.setattr(shorteners.httpx, "Client", _FakeClient)
+    return captured_urls
+
+
+def test_dual_step_link4m_and_step2_flow(monkeypatch):
     from urllib.parse import parse_qs, unquote, urlparse
 
+    captured = _mock_link4m_client(monkeypatch)
     os.environ["AD_PROVIDER"] = "link4m"
     os.environ["AD_API_TOKEN"] = "testtoken4m"
     os.environ["AD_PROVIDER_STEP2"] = "demo"
@@ -157,10 +187,11 @@ def test_dual_step_link4m_and_step2_flow():
         body = res.json()
         assert body["total_steps"] == 2
         assert body["provider"] == "link4m"
-        assert body["key_link"].startswith("https://link4m.com/st?api=testtoken4m&url=")
+        assert body["key_link"] == "https://link4m.net/mock1"
+        assert captured[0].startswith("https://link4m.co/api-shorten/v2?api=testtoken4m&url=")
 
         # Extract step2 token from Link4M target URL
-        inner_url = unquote(parse_qs(urlparse(body["key_link"]).query)["url"][0])
+        inner_url = unquote(parse_qs(urlparse(captured[0]).query)["url"][0])
         step2_tok = parse_qs(urlparse(inner_url).query)["token"][0]
 
         # Lookup claim token directly from session DB to test anti-skip protection
@@ -204,9 +235,10 @@ def test_dual_step_link4m_and_step2_flow():
         os.environ.pop("MIN_STEP1_SECONDS", None)
 
 
-def test_four_step_flow_and_antiskip():
+def test_four_step_flow_and_antiskip(monkeypatch):
     from urllib.parse import parse_qs, unquote, urlparse
 
+    captured = _mock_link4m_client(monkeypatch)
     os.environ["AD_PROVIDER"] = "link4m"
     os.environ["AD_API_TOKEN"] = "tok1"
     os.environ["AD_PROVIDER_STEP2"] = "demo"
@@ -232,9 +264,10 @@ def test_four_step_flow_and_antiskip():
         body = res.json()
         assert body["total_steps"] == 4
         assert body["provider"] == "link4m"
-        assert body["key_link"].startswith("https://link4m.com/st?api=tok1&url=")
+        assert body["key_link"] == "https://link4m.net/mock1"
+        assert captured[0].startswith("https://link4m.co/api-shorten/v2?api=tok1&url=")
 
-        inner2 = unquote(parse_qs(urlparse(body["key_link"]).query)["url"][0])
+        inner2 = unquote(parse_qs(urlparse(captured[0]).query)["url"][0])
         q2 = parse_qs(urlparse(inner2).query)
         assert q2["step"][0] == "2"
         tok2 = q2["token"][0]
@@ -265,12 +298,13 @@ def test_four_step_flow_and_antiskip():
         assert s3.status_code == 200
         assert "step=4" in s3.json()["next_link"]
 
-        # Wait Step 3 -> Step 4 init (Link4M Quick Link back to /unlock)
+        # Wait Step 3 -> Step 4 init (Link4M API back to /unlock)
         time.sleep(1.2)
         s4 = client.post(f"/api/v1/step/init?step=4&token={tok4}", headers=HEADERS)
         assert s4.status_code == 200
         s4_link = s4.json()["next_link"]
-        assert s4_link.startswith("https://link4m.com/st?api=tok4&url=")
+        assert s4_link == "https://link4m.net/mock2"
+        assert captured[1].startswith("https://link4m.co/api-shorten/v2?api=tok4&url=")
 
         # Claiming immediately after Step 4 fails min wait 429
         assert client.post(f"/api/v1/claim?token={claim_tok}", headers=HEADERS).status_code == 429
