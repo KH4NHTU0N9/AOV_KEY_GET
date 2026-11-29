@@ -202,8 +202,9 @@
         msg.textContent = "";
         document.getElementById("shortUrlBox").textContent = res.key_link;
         document.getElementById("openLinkBtn").href = res.key_link;
+        const stepLabel = res.total_steps > 1 ? `Bước 1/${res.total_steps} • ` : "";
         document.getElementById("providerInfo").textContent =
-          `Nhà cung cấp: ${res.provider.toUpperCase()} • Chờ tối thiểu ${res.min_wait_sec}s trên trang quảng cáo • KT AOV`;
+          `${stepLabel}Nhà cung cấp: ${res.provider.toUpperCase()} • Chờ tối thiểu ${res.min_wait_sec}s trên trang quảng cáo • KT AOV`;
         document.getElementById("linkModal").classList.add("open");
       } catch (e) {
         msg.className = "msg err";

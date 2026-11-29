@@ -160,6 +160,11 @@ def unlock_page():
     return HTMLResponse((STATIC_DIR / "unlock.html").read_text(encoding="utf-8"))
 
 
+@app.get("/step2", response_class=HTMLResponse)
+def step2_page():
+    return HTMLResponse((STATIC_DIR / "step2.html").read_text(encoding="utf-8"))
+
+
 @app.get("/admin", response_class=HTMLResponse)
 def admin_page():
     return HTMLResponse((STATIC_DIR / "admin.html").read_text(encoding="utf-8"))
@@ -223,8 +228,19 @@ def create_ad_session(body: CreateSessionRequest, request: Request):
         public_base = str(request.base_url).rstrip("/")
     callback_url = f"{public_base}/unlock?token={claim_token}"
 
-    prov, short_url = shorten_ad_link(callback_url)
-    min_wait = DEMO_MIN_WAIT_SEC if prov == "demo" else DEFAULT_MIN_WAIT_SEC
+    step2_prov = os.getenv("AD_PROVIDER_STEP2", "").strip().lower()
+    step2_api_tok = os.getenv("AD_API_TOKEN_STEP2", "").strip()
+    dual_step = bool(step2_prov and (step2_prov == "demo" or step2_api_tok))
+
+    step2_token = db.sign_step2_token(session_id, nonce) if dual_step else None
+    step1_target = f"{public_base}/step2?token={step2_token}" if dual_step else callback_url
+
+    prov, short_url = shorten_ad_link(step1_target)
+    demo_wait = int(os.getenv("DEMO_MIN_WAIT_SECONDS", "3"))
+    if dual_step:
+        min_wait = demo_wait if prov == "demo" else int(os.getenv("MIN_STEP1_SECONDS", "8"))
+    else:
+        min_wait = demo_wait if prov == "demo" else int(os.getenv("MIN_ELAPSED_SECONDS", str(DEFAULT_MIN_WAIT_SEC)))
 
     sess = db.create_session(
         session_id=session_id,
@@ -232,19 +248,77 @@ def create_ad_session(body: CreateSessionRequest, request: Request):
         client_code=code,
         ip_hash=ip_hash,
         ua_hash=db.hash_value(ua),
-        provider=prov,
+        provider=f"{prov}+{step2_prov}" if dual_step else prov,
         short_url=short_url,
         callback_url=callback_url,
         min_wait_sec=min_wait,
     )
-    db.log_event("create_session", code, ip_hash, "ok", f"provider={prov}")
+    if step2_token:
+        db.set_step2_token(session_id, step2_token)
+    db.log_event("create_session", code, ip_hash, "ok", f"provider={prov}" + (f"+{step2_prov}" if dual_step else ""))
     return {
         "ok": True,
         "code": code,
         "provider": prov,
+        "total_steps": 2 if dual_step else 1,
         "key_link": sess["short_url"],
         "min_wait_sec": min_wait,
         "expires_at": sess["expires_at"],
+    }
+
+
+@app.post("/api/v1/step2/init")
+def init_step2(token: str = Query(..., min_length=10), request: Request = None):
+    ip = get_client_ip(request) if request else "127.0.0.1"
+    ip_hash = db.hash_value(ip)
+    session_id = db.verify_step2_token(token)
+    if not session_id:
+        db.log_event("step2_init", "", ip_hash, "blocked", "invalid_step2_token")
+        raise HTTPException(status_code=403, detail="Token Bước 2 không hợp lệ hoặc đã bị sửa đổi.")
+
+    sess = db.get_session_by_id(session_id)
+    if not sess or not sess.get("step2_token") or not hmac.compare_digest(sess["step2_token"], token):
+        db.log_event("step2_init", "", ip_hash, "blocked", "session_not_found")
+        raise HTTPException(status_code=404, detail="Phiên Bước 2 không tồn tại.")
+
+    now = int(time.time())
+    if now > sess["expires_at"]:
+        db.log_event("step2_init", sess["client_code"], ip_hash, "blocked", "session_expired")
+        raise HTTPException(status_code=410, detail="Liên kết đã hết hạn, vui lòng tạo lại.")
+
+    if sess.get("step2_verified_at") is None:
+        elapsed = now - sess["created_at"]
+        if elapsed < sess["min_wait_sec"]:
+            remain = sess["min_wait_sec"] - elapsed
+            db.log_event("step2_init", sess["client_code"], ip_hash, "blocked", f"step1_too_fast elapsed={elapsed}s")
+            raise HTTPException(
+                status_code=429,
+                detail=f"Phát hiện vượt Bước 1 quá nhanh ({elapsed}s < {sess['min_wait_sec']}s). Vui lòng đợi thêm {remain}s rồi tải lại trang.",
+            )
+
+    step2_prov = os.getenv("AD_PROVIDER_STEP2", "demo").strip().lower()
+    step2_api_tok = os.getenv("AD_API_TOKEN_STEP2", "").strip()
+    step2_tpl = os.getenv("AD_CUSTOM_API_TEMPLATE_STEP2", "").strip()
+
+    if sess.get("step2_short_url"):
+        return {
+            "ok": True,
+            "provider": step2_prov,
+            "step2_link": sess["step2_short_url"],
+        }
+
+    used_prov, step2_url = shorten_ad_link(
+        sess["callback_url"],
+        provider=step2_prov,
+        api_token=step2_api_tok,
+        custom_template=step2_tpl,
+    )
+    db.set_step2_ready(session_id, now, step2_url)
+    db.log_event("step2_init", sess["client_code"], ip_hash, "ok", f"provider2={used_prov}")
+    return {
+        "ok": True,
+        "provider": used_prov,
+        "step2_link": step2_url,
     }
 
 
@@ -282,14 +356,30 @@ def claim_key(token: str = Query(..., min_length=10), request: Request = None):
         db.log_event("claim", sess["client_code"], ip_hash, "blocked", "ip_mismatch")
         raise HTTPException(status_code=403, detail="IP nhận key không khớp với IP tạo phiên.")
 
-    elapsed = now - sess["created_at"]
-    if elapsed < sess["min_wait_sec"]:
-        remain = sess["min_wait_sec"] - elapsed
-        db.log_event("claim", sess["client_code"], ip_hash, "blocked", f"too_fast elapsed={elapsed}s")
-        raise HTTPException(
-            status_code=429,
-            detail=f"Phát hiện vượt link quá nhanh ({elapsed}s < {sess['min_wait_sec']}s). Vui lòng đợi thêm {remain}s rồi tải lại trang.",
-        )
+    if sess.get("step2_token"):
+        verified_at = sess.get("step2_verified_at")
+        if verified_at is None:
+            db.log_event("claim", sess["client_code"], ip_hash, "blocked", "step1_not_completed")
+            raise HTTPException(status_code=403, detail="Bạn chưa hoàn thành Bước 1/2.")
+        step2_prov = os.getenv("AD_PROVIDER_STEP2", "demo").strip().lower()
+        step2_min = int(os.getenv("DEMO_MIN_WAIT_SECONDS", "3")) if step2_prov == "demo" else int(os.getenv("MIN_STEP2_SECONDS", "15"))
+        elapsed2 = now - verified_at
+        if elapsed2 < step2_min:
+            remain = step2_min - elapsed2
+            db.log_event("claim", sess["client_code"], ip_hash, "blocked", f"step2_too_fast elapsed={elapsed2}s")
+            raise HTTPException(
+                status_code=429,
+                detail=f"Phát hiện vượt Bước 2 quá nhanh ({elapsed2}s < {step2_min}s). Vui lòng đợi thêm {remain}s rồi tải lại trang.",
+            )
+    else:
+        elapsed = now - sess["created_at"]
+        if elapsed < sess["min_wait_sec"]:
+            remain = sess["min_wait_sec"] - elapsed
+            db.log_event("claim", sess["client_code"], ip_hash, "blocked", f"too_fast elapsed={elapsed}s")
+            raise HTTPException(
+                status_code=429,
+                detail=f"Phát hiện vượt link quá nhanh ({elapsed}s < {sess['min_wait_sec']}s). Vui lòng đợi thêm {remain}s rồi tải lại trang.",
+            )
 
     if not db.reserve_claim_atomic(session_id, now):
         latest = db.get_session_by_id(session_id)

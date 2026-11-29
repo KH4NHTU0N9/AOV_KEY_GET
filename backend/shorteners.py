@@ -8,12 +8,13 @@ def shorten_ad_link(callback_url: str, provider: str = "", api_token: str = "", 
     Create a monetized short-link wrapping `callback_url`.
 
     Supported providers:
-      - demo       : local testing mode (returns callback_url directly)
-      - yeumoney   : https://yeumoney.com/QL_api.php?token=...&format=json&url=...
-      - link4m     : https://link4m.co/api-shorten/v2?api=...&url=...
-      - layma      : https://api.layma.net/api/admin/shortlink/quicklink?tokenConnect=...&link=...
-      - traffic1s  : https://traffic1s.com/api?api=...&url=...
-      - custom     : custom HTTP GET template containing {api} and {url}
+      - demo         : local testing mode (returns callback_url directly)
+      - link4m       : Link4M Quick Link (https://link4m.com/st?api=...&url=...) — bypasses server-side CF 403
+      - link4m_api   : https://link4m.co/api-shorten/v2?api=...&url=...
+      - yeumoney     : https://yeumoney.com/QL_api.php?token=...&format=json&url=...
+      - layma        : https://api.layma.net/api/admin/shortlink/quicklink?tokenConnect=...&link=...
+      - traffic1s    : https://traffic1s.com/api?api=...&url=...
+      - custom       : custom HTTP GET template containing {api} and {url}
     Returns: (used_provider, shortened_url)
     """
     prov = (provider or os.getenv("AD_PROVIDER", "demo")).strip().lower()
@@ -24,10 +25,14 @@ def shorten_ad_link(callback_url: str, provider: str = "", api_token: str = "", 
         return "demo", callback_url
 
     encoded_url = quote_plus(callback_url)
+    if prov == "link4m":
+        # Browser-side Quick Link skips Cloudflare server-side challenge on link4m.co API
+        return "link4m", f"https://link4m.com/st?api={quote_plus(token)}&url={encoded_url}"
+
     api_url = ""
     if prov == "yeumoney":
         api_url = f"https://yeumoney.com/QL_api.php?token={quote_plus(token)}&format=json&url={encoded_url}"
-    elif prov == "link4m":
+    elif prov == "link4m_api":
         api_url = f"https://link4m.co/api-shorten/v2?api={quote_plus(token)}&url={encoded_url}"
     elif prov == "layma":
         api_url = f"https://api.layma.net/api/admin/shortlink/quicklink?tokenConnect={quote_plus(token)}&link={encoded_url}"

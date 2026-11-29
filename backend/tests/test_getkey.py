@@ -9,6 +9,9 @@ from fastapi.testclient import TestClient
 TEMP_DATA = Path(tempfile.mkdtemp(prefix="getkey_test_"))
 os.environ["GATE_DATA_DIR"] = str(TEMP_DATA)
 os.environ["AD_PROVIDER"] = "demo"
+os.environ["AD_API_TOKEN"] = ""
+os.environ["AD_PROVIDER_STEP2"] = ""
+os.environ["AD_API_TOKEN_STEP2"] = ""
 os.environ["DEMO_MIN_WAIT_SECONDS"] = "2"
 os.environ["RATE_WINDOW_SECONDS"] = "3600"
 os.environ["MAX_SESSIONS_PER_IP"] = "10"
@@ -121,6 +124,73 @@ def test_math_challenge_cannot_be_replayed_and_templates_escape():
     assert second.status_code == 403
 
     static_dir = Path(__file__).resolve().parents[1] / "static"
-    for fname in ("admin.html", "unlock.html"):
+    for fname in ("admin.html", "unlock.html", "step2.html"):
         html = (static_dir / fname).read_text(encoding="utf-8")
         assert "escHtml(" in html
+
+
+def test_dual_step_link4m_and_step2_flow():
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    os.environ["AD_PROVIDER"] = "link4m"
+    os.environ["AD_API_TOKEN"] = "testtoken4m"
+    os.environ["AD_PROVIDER_STEP2"] = "demo"
+    os.environ["MIN_STEP1_SECONDS"] = "2"
+    os.environ["DEMO_MIN_WAIT_SECONDS"] = "2"
+    try:
+        ch = client.get("/api/v1/challenge", headers=HEADERS).json()
+        res = client.post(
+            "/api/v1/sessions",
+            headers=HEADERS,
+            json={
+                "code": "dual-test-1",
+                "challenge_id": ch["challenge_id"],
+                "challenge_answer": _solve_math(ch["question"]),
+                "challenge_sig": ch["challenge_sig"],
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["total_steps"] == 2
+        assert body["provider"] == "link4m"
+        assert body["key_link"].startswith("https://link4m.com/st?api=testtoken4m&url=")
+
+        # Extract step2 token from Link4M target URL
+        inner_url = unquote(parse_qs(urlparse(body["key_link"]).query)["url"][0])
+        step2_tok = parse_qs(urlparse(inner_url).query)["token"][0]
+
+        # Lookup claim token directly from session DB to test anti-skip protection
+        sid = gate_app.db.verify_step2_token(step2_tok)
+        assert sid is not None
+        sess = gate_app.db.get_session_by_id(sid)
+        claim_tok = sess["claim_token"]
+
+        # Jumping directly to /api/v1/claim before Step 1 completes must fail with 403
+        skip_r = client.post(f"/api/v1/claim?token={claim_tok}", headers=HEADERS)
+        assert skip_r.status_code == 403
+
+        # Step2 too fast must return 429
+        fast_s2 = client.post(f"/api/v1/step2/init?token={step2_tok}", headers=HEADERS)
+        assert fast_s2.status_code == 429
+
+        # Wait Step 1 duration -> step2 init returns callback URL
+        time.sleep(2.2)
+        ok_s2 = client.post(f"/api/v1/step2/init?token={step2_tok}", headers=HEADERS)
+        assert ok_s2.status_code == 200
+        assert "step2_link" in ok_s2.json()
+
+        # Claiming immediately after step2 init fails min wait (429)
+        fast_claim = client.post(f"/api/v1/claim?token={claim_tok}", headers=HEADERS)
+        assert fast_claim.status_code == 429
+
+        # Wait Step 2 duration -> claim issues key
+        time.sleep(2.2)
+        done = client.post(f"/api/v1/claim?token={claim_tok}", headers=HEADERS)
+        assert done.status_code == 200
+        assert done.json()["license_key"].startswith("KTAOVFREE-")
+    finally:
+        os.environ["AD_PROVIDER"] = "demo"
+        os.environ["AD_API_TOKEN"] = ""
+        os.environ["AD_PROVIDER_STEP2"] = ""
+        os.environ["AD_API_TOKEN_STEP2"] = ""
+        os.environ.pop("MIN_STEP1_SECONDS", None)

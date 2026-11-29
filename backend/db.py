@@ -72,7 +72,10 @@ class GateDatabase:
                 created_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
                 claimed_at INTEGER,
-                issued_key TEXT
+                issued_key TEXT,
+                step2_token TEXT,
+                step2_short_url TEXT,
+                step2_verified_at INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS issued_keys (
@@ -103,6 +106,17 @@ class GateDatabase:
             );
             """
         )
+        # Migrate existing ad_sessions table if upgrading from single-step schema
+        existing_cols = {
+            r["name"] for r in self.conn.execute("PRAGMA table_info(ad_sessions)").fetchall()
+        }
+        for col, col_type in (
+            ("step2_token", "TEXT"),
+            ("step2_short_url", "TEXT"),
+            ("step2_verified_at", "INTEGER"),
+        ):
+            if col not in existing_cols:
+                self.conn.execute(f"ALTER TABLE ad_sessions ADD COLUMN {col} {col_type}")
         self.conn.commit()
 
     @staticmethod
@@ -127,6 +141,44 @@ class GateDatabase:
         if not hmac.compare_digest(sig, expected):
             return None
         return session_id
+
+    def sign_step2_token(self, session_id: str, nonce: str) -> str:
+        msg = f"step2:{session_id}.{nonce}".encode("utf-8")
+        sig = hmac.new(self.hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:24]
+        return f"{session_id}.{nonce}.{sig}"
+
+    def verify_step2_token(self, token: str) -> Optional[str]:
+        parts = token.strip().split(".")
+        if len(parts) != 3:
+            return None
+        session_id, nonce, sig = parts
+        expected = hmac.new(
+            self.hmac_secret.encode("utf-8"),
+            f"step2:{session_id}.{nonce}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:24]
+        if not hmac.compare_digest(sig, expected):
+            return None
+        return session_id
+
+    def set_step2_token(self, session_id: str, step2_token: str) -> None:
+        self.conn.execute(
+            "UPDATE ad_sessions SET step2_token = ? WHERE id = ?",
+            (step2_token, session_id),
+        )
+        self.conn.commit()
+
+    def set_step2_ready(self, session_id: str, verified_at: int, step2_short_url: str) -> None:
+        self.conn.execute(
+            """
+            UPDATE ad_sessions
+            SET step2_verified_at = COALESCE(step2_verified_at, ?),
+                step2_short_url = ?
+            WHERE id = ?
+            """,
+            (verified_at, step2_short_url, session_id),
+        )
+        self.conn.commit()
 
     def count_recent_ip_sessions(self, ip_hash: str, window_sec: int) -> int:
         cutoff = int(time.time()) - window_sec
