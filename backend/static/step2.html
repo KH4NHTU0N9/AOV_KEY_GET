@@ -27,6 +27,23 @@
     <a class="btn-ghost" href="/">← Quay lại trang Get Key</a>
   </div>
   <script>
+    function runCountdown(seconds, onTick, onDone) {
+      let remain = Math.max(0, Number(seconds) || 0);
+      onTick(remain);
+      if (remain <= 0) {
+        onDone();
+        return;
+      }
+      const timer = setInterval(() => {
+        remain -= 1;
+        onTick(remain);
+        if (remain <= 0) {
+          clearInterval(timer);
+          onDone();
+        }
+      }, 1000);
+    }
+
     async function initStep() {
       const params = new URLSearchParams(window.location.search);
       const step = Math.max(2, parseInt(params.get("step") || "2", 10) || 2);
@@ -50,6 +67,22 @@
       try {
         const r = await fetch(`/api/v1/step/init?step=${encodeURIComponent(step)}&token=${encodeURIComponent(token)}`, { method: "POST" });
         const res = await r.json();
+        if (r.status === 429) {
+          const m = String(res.detail || "").match(/đợi thêm\s+(\d+)s/i);
+          const waitSec = m ? parseInt(m[1], 10) : 5;
+          badge.textContent = `Đang xác thực Bước ${step - 1}...`;
+          heading.textContent = "Vui lòng đợi đếm ngược";
+          box.innerHTML = `<p class="meta">Đang kiểm tra thời gian hợp lệ bước trước...</p><div class="link-box" id="retryTimer">Tự động mở sau ${escHtml(waitSec)}s</div>`;
+          runCountdown(
+            waitSec,
+            (sec) => {
+              const el = document.getElementById("retryTimer");
+              if (el) el.textContent = sec > 0 ? `Tự động mở sau ${sec}s...` : "Đang mở liên kết...";
+            },
+            () => initStep()
+          );
+          return;
+        }
         if (!r.ok) {
           badge.textContent = `Chờ / Lỗi Bước ${step}`;
           heading.textContent = "Chưa đủ điều kiện qua bước";
@@ -64,10 +97,31 @@
           ? "Bước cuối cùng để mở khóa Key 24h"
           : `Còn ${remainSteps} bước nữa để nhận Key 24h`;
         box.innerHTML = `
-          <p class="meta">Bấm nút dưới đây để vượt <b>Bước ${escHtml(step)}/${escHtml(total)} (${escHtml(res.provider)})</b> • Chờ tối thiểu ${escHtml(res.min_wait_sec)}s:</p>
+          <p class="meta">Tự đếm 10s trước khi mở <b>Bước ${escHtml(step)}/${escHtml(total)} (${escHtml(res.provider)})</b> • Tối thiểu ${escHtml(res.min_wait_sec)}s:</p>
           <div class="link-box">${escHtml(targetLink)}</div>
-          <a class="btn" href="${escHtml(targetLink)}">TIẾP TỤC BƯỚC ${escHtml(step)} / ${escHtml(total)}</a>
+          <a id="nextStepBtn" class="btn" href="${escHtml(targetLink)}">ĐỢI (10s)...</a>
         `;
+        const nextBtn = document.getElementById("nextStepBtn");
+        nextBtn.addEventListener("click", (e) => {
+          if (nextBtn.dataset.locked === "1") e.preventDefault();
+        });
+        runCountdown(
+          10,
+          (sec) => {
+            if (sec > 0) {
+              nextBtn.dataset.locked = "1";
+              nextBtn.style.opacity = "0.55";
+              nextBtn.style.pointerEvents = "none";
+              nextBtn.textContent = `VUI LÒNG ĐỢI (${sec}s)...`;
+            } else {
+              nextBtn.dataset.locked = "0";
+              nextBtn.style.opacity = "1";
+              nextBtn.style.pointerEvents = "auto";
+              nextBtn.textContent = `TIẾP TỤC BƯỚC ${step} / ${total}`;
+            }
+          },
+          () => {}
+        );
       } catch (e) {
         badge.textContent = "Lỗi mạng";
         box.innerHTML = `<p class="err">Lỗi kết nối server.</p>`;

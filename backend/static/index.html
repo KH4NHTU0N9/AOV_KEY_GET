@@ -137,6 +137,44 @@
   <script>
     let challengeState = null;
     let turnstileToken = "";
+    let modalCountdownTimer = null;
+
+    function startOpenLinkCountdown(btn, seconds) {
+      if (modalCountdownTimer) {
+        clearInterval(modalCountdownTimer);
+        modalCountdownTimer = null;
+      }
+      let remain = Math.max(0, Number(seconds) || 0);
+      const syncState = () => {
+        if (remain > 0) {
+          btn.dataset.locked = "1";
+          btn.style.opacity = "0.55";
+          btn.style.pointerEvents = "none";
+          btn.textContent = `VUI LÒNG ĐỢI (${remain}s)...`;
+        } else {
+          btn.dataset.locked = "0";
+          btn.style.opacity = "1";
+          btn.style.pointerEvents = "auto";
+          btn.textContent = "OPEN LINK";
+        }
+      };
+      syncState();
+      if (remain <= 0) return;
+      modalCountdownTimer = setInterval(() => {
+        remain -= 1;
+        syncState();
+        if (remain <= 0) {
+          clearInterval(modalCountdownTimer);
+          modalCountdownTimer = null;
+        }
+      }, 1000);
+    }
+
+    document.getElementById("openLinkBtn").addEventListener("click", (e) => {
+      if (e.currentTarget.dataset.locked === "1") {
+        e.preventDefault();
+      }
+    });
 
     function initCodeFromUrl() {
       const params = new URLSearchParams(window.location.search);
@@ -200,12 +238,15 @@
           return;
         }
         msg.textContent = "";
+        const openBtn = document.getElementById("openLinkBtn");
         document.getElementById("shortUrlBox").textContent = res.key_link;
-        document.getElementById("openLinkBtn").href = res.key_link;
+        openBtn.href = res.key_link;
         const stepLabel = res.total_steps > 1 ? `Bước 1/${res.total_steps} • ` : "";
+        const gateWaitSec = 10;
         document.getElementById("providerInfo").textContent =
-          `${stepLabel}Nhà cung cấp: ${res.provider.toUpperCase()} • Chờ tối thiểu ${res.min_wait_sec}s trên trang quảng cáo • KT AOV`;
+          `${stepLabel}Nhà cung cấp: ${res.provider.toUpperCase()} • Tự đếm ${gateWaitSec}s trước khi mở (tối thiểu ${res.min_wait_sec}s/vòng) • KT AOV`;
         document.getElementById("linkModal").classList.add("open");
+        startOpenLinkCountdown(openBtn, gateWaitSec);
       } catch (e) {
         msg.className = "msg err";
         msg.textContent = "Lỗi kết nối máy chủ";
@@ -215,6 +256,10 @@
     });
 
     document.getElementById("closeModalBtn").addEventListener("click", () => {
+      if (modalCountdownTimer) {
+        clearInterval(modalCountdownTimer);
+        modalCountdownTimer = null;
+      }
       document.getElementById("linkModal").classList.remove("open");
     });
 
