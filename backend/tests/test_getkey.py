@@ -12,6 +12,10 @@ os.environ["AD_PROVIDER"] = "demo"
 os.environ["AD_API_TOKEN"] = ""
 os.environ["AD_PROVIDER_STEP2"] = ""
 os.environ["AD_API_TOKEN_STEP2"] = ""
+os.environ["AD_PROVIDER_STEP3"] = ""
+os.environ["AD_API_TOKEN_STEP3"] = ""
+os.environ["AD_PROVIDER_STEP4"] = ""
+os.environ["AD_API_TOKEN_STEP4"] = ""
 os.environ["DEMO_MIN_WAIT_SECONDS"] = "2"
 os.environ["RATE_WINDOW_SECONDS"] = "3600"
 os.environ["MAX_SESSIONS_PER_IP"] = "10"
@@ -189,8 +193,101 @@ def test_dual_step_link4m_and_step2_flow():
         assert done.status_code == 200
         assert done.json()["license_key"].startswith("KTAOVFREE-")
     finally:
+        for k in (
+            "AD_API_TOKEN",
+            "AD_PROVIDER_STEP2", "AD_API_TOKEN_STEP2",
+            "AD_PROVIDER_STEP3", "AD_API_TOKEN_STEP3",
+            "AD_PROVIDER_STEP4", "AD_API_TOKEN_STEP4",
+        ):
+            os.environ[k] = ""
         os.environ["AD_PROVIDER"] = "demo"
-        os.environ["AD_API_TOKEN"] = ""
-        os.environ["AD_PROVIDER_STEP2"] = ""
-        os.environ["AD_API_TOKEN_STEP2"] = ""
         os.environ.pop("MIN_STEP1_SECONDS", None)
+
+
+def test_four_step_flow_and_antiskip():
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    os.environ["AD_PROVIDER"] = "link4m"
+    os.environ["AD_API_TOKEN"] = "tok1"
+    os.environ["AD_PROVIDER_STEP2"] = "demo"
+    os.environ["AD_PROVIDER_STEP3"] = "demo"
+    os.environ["AD_PROVIDER_STEP4"] = "link4m"
+    os.environ["AD_API_TOKEN_STEP4"] = "tok4"
+    os.environ["MIN_STEP1_SECONDS"] = "1"
+    os.environ["MIN_STEP4_SECONDS"] = "1"
+    os.environ["DEMO_MIN_WAIT_SECONDS"] = "1"
+    try:
+        ch = client.get("/api/v1/challenge", headers=HEADERS).json()
+        res = client.post(
+            "/api/v1/sessions",
+            headers=HEADERS,
+            json={
+                "code": "quad-test-1",
+                "challenge_id": ch["challenge_id"],
+                "challenge_answer": _solve_math(ch["question"]),
+                "challenge_sig": ch["challenge_sig"],
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["total_steps"] == 4
+        assert body["provider"] == "link4m"
+        assert body["key_link"].startswith("https://link4m.com/st?api=tok1&url=")
+
+        inner2 = unquote(parse_qs(urlparse(body["key_link"]).query)["url"][0])
+        q2 = parse_qs(urlparse(inner2).query)
+        assert q2["step"][0] == "2"
+        tok2 = q2["token"][0]
+
+        sid = gate_app.db.verify_step_token(tok2, 2)
+        assert sid is not None
+        sess = gate_app.db.get_session_by_id(sid)
+        steps = gate_app.db.get_steps(sess)
+        assert len(steps) == 4
+        tok3 = steps[2]["token"]
+        tok4 = steps[3]["token"]
+        claim_tok = sess["claim_token"]
+
+        # Jumping directly to Step 3 or Claim must fail 403
+        assert client.post(f"/api/v1/step/init?step=3&token={tok3}", headers=HEADERS).status_code == 403
+        assert client.post(f"/api/v1/claim?token={claim_tok}", headers=HEADERS).status_code == 403
+
+        # Wait Step 1 -> Step 2 init
+        time.sleep(1.2)
+        s2 = client.post(f"/api/v1/step/init?step=2&token={tok2}", headers=HEADERS)
+        assert s2.status_code == 200
+        assert s2.json()["total_steps"] == 4
+        assert "step=3" in s2.json()["next_link"]
+
+        # Wait Step 2 -> Step 3 init
+        time.sleep(1.2)
+        s3 = client.post(f"/api/v1/step/init?step=3&token={tok3}", headers=HEADERS)
+        assert s3.status_code == 200
+        assert "step=4" in s3.json()["next_link"]
+
+        # Wait Step 3 -> Step 4 init (Link4M Quick Link back to /unlock)
+        time.sleep(1.2)
+        s4 = client.post(f"/api/v1/step/init?step=4&token={tok4}", headers=HEADERS)
+        assert s4.status_code == 200
+        s4_link = s4.json()["next_link"]
+        assert s4_link.startswith("https://link4m.com/st?api=tok4&url=")
+
+        # Claiming immediately after Step 4 fails min wait 429
+        assert client.post(f"/api/v1/claim?token={claim_tok}", headers=HEADERS).status_code == 429
+
+        # Wait Step 4 -> Claim issues key
+        time.sleep(1.2)
+        done = client.post(f"/api/v1/claim?token={claim_tok}", headers=HEADERS)
+        assert done.status_code == 200
+        assert done.json()["license_key"].startswith("KTAOVFREE-")
+    finally:
+        for k in (
+            "AD_API_TOKEN",
+            "AD_PROVIDER_STEP2", "AD_API_TOKEN_STEP2",
+            "AD_PROVIDER_STEP3", "AD_API_TOKEN_STEP3",
+            "AD_PROVIDER_STEP4", "AD_API_TOKEN_STEP4",
+            "MIN_STEP1_SECONDS", "MIN_STEP4_SECONDS",
+        ):
+            os.environ[k] = ""
+        os.environ["AD_PROVIDER"] = "demo"
+        os.environ["DEMO_MIN_WAIT_SECONDS"] = "2"

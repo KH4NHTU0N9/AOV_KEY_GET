@@ -160,6 +160,7 @@ def unlock_page():
     return HTMLResponse((STATIC_DIR / "unlock.html").read_text(encoding="utf-8"))
 
 
+@app.get("/step", response_class=HTMLResponse)
 @app.get("/step2", response_class=HTMLResponse)
 def step2_page():
     return HTMLResponse((STATIC_DIR / "step2.html").read_text(encoding="utf-8"))
@@ -187,6 +188,44 @@ def get_challenge():
         "ad_provider": os.getenv("AD_PROVIDER", "demo").strip().lower(),
         "duration_hours": DEFAULT_KEY_HOURS,
     }
+
+
+def _load_ad_steps() -> list[dict]:
+    """Read configured 1..N ad provider steps from environment variables."""
+    demo_wait = int(os.getenv("DEMO_MIN_WAIT_SECONDS", "3"))
+    p1 = os.getenv("AD_PROVIDER", "demo").strip().lower() or "demo"
+    steps = [
+        {
+            "step": 1,
+            "provider": p1,
+            "api_token": os.getenv("AD_API_TOKEN", "").strip(),
+            "custom_template": os.getenv("AD_CUSTOM_API_TEMPLATE", "").strip(),
+            "min_wait_sec": None,  # Resolved after multi-step length is known
+        }
+    ]
+    for idx in range(2, 9):
+        prov = os.getenv(f"AD_PROVIDER_STEP{idx}", "").strip().lower()
+        api_tok = os.getenv(f"AD_API_TOKEN_STEP{idx}", "").strip()
+        if not prov or (prov != "demo" and not api_tok):
+            break
+        tpl = os.getenv(f"AD_CUSTOM_API_TEMPLATE_STEP{idx}", "").strip()
+        wait_default = "15" if prov == "yeumoney" else "10"
+        wait_sec = demo_wait if prov == "demo" else int(os.getenv(f"MIN_STEP{idx}_SECONDS", wait_default))
+        steps.append(
+            {
+                "step": idx,
+                "provider": prov,
+                "api_token": api_tok,
+                "custom_template": tpl,
+                "min_wait_sec": wait_sec,
+            }
+        )
+
+    if len(steps) > 1:
+        steps[0]["min_wait_sec"] = demo_wait if p1 == "demo" else int(os.getenv("MIN_STEP1_SECONDS", "10"))
+    else:
+        steps[0]["min_wait_sec"] = demo_wait if p1 == "demo" else int(os.getenv("MIN_ELAPSED_SECONDS", str(DEFAULT_MIN_WAIT_SEC)))
+    return steps
 
 
 @app.post("/api/v1/sessions")
@@ -228,98 +267,172 @@ def create_ad_session(body: CreateSessionRequest, request: Request):
         public_base = str(request.base_url).rstrip("/")
     callback_url = f"{public_base}/unlock?token={claim_token}"
 
-    step2_prov = os.getenv("AD_PROVIDER_STEP2", "").strip().lower()
-    step2_api_tok = os.getenv("AD_API_TOKEN_STEP2", "").strip()
-    dual_step = bool(step2_prov and (step2_prov == "demo" or step2_api_tok))
+    cfg_steps = _load_ad_steps()
+    total_steps = len(cfg_steps)
+    step_records = []
+    for s in cfg_steps:
+        idx = s["step"]
+        tok = db.sign_step_token(session_id, nonce, idx) if idx >= 2 else None
+        step_records.append(
+            {
+                "step": idx,
+                "provider": s["provider"],
+                "min_wait_sec": s["min_wait_sec"],
+                "token": tok,
+                "short_url": None,
+                "started_at": None,
+            }
+        )
 
-    step2_token = db.sign_step2_token(session_id, nonce) if dual_step else None
-    step1_target = f"{public_base}/step2?token={step2_token}" if dual_step else callback_url
+    step1_target = (
+        f"{public_base}/step?step=2&token={step_records[1]['token']}"
+        if total_steps > 1
+        else callback_url
+    )
+    prov, short_url = shorten_ad_link(
+        step1_target,
+        provider=cfg_steps[0]["provider"],
+        api_token=cfg_steps[0]["api_token"],
+        custom_template=cfg_steps[0]["custom_template"],
+    )
+    min_wait = step_records[0]["min_wait_sec"]
+    step_records[0]["provider"] = prov
+    step_records[0]["short_url"] = short_url
+    step_records[0]["started_at"] = int(time.time())
 
-    prov, short_url = shorten_ad_link(step1_target)
-    demo_wait = int(os.getenv("DEMO_MIN_WAIT_SECONDS", "3"))
-    if dual_step:
-        min_wait = demo_wait if prov == "demo" else int(os.getenv("MIN_STEP1_SECONDS", "8"))
-    else:
-        min_wait = demo_wait if prov == "demo" else int(os.getenv("MIN_ELAPSED_SECONDS", str(DEFAULT_MIN_WAIT_SEC)))
-
+    provider_summary = "+".join(s["provider"] for s in step_records)
     sess = db.create_session(
         session_id=session_id,
         claim_token=claim_token,
         client_code=code,
         ip_hash=ip_hash,
         ua_hash=db.hash_value(ua),
-        provider=f"{prov}+{step2_prov}" if dual_step else prov,
+        provider=provider_summary,
         short_url=short_url,
         callback_url=callback_url,
         min_wait_sec=min_wait,
     )
-    if step2_token:
-        db.set_step2_token(session_id, step2_token)
-    db.log_event("create_session", code, ip_hash, "ok", f"provider={prov}" + (f"+{step2_prov}" if dual_step else ""))
+    db.set_steps(session_id, step_records)
+    db.log_event("create_session", code, ip_hash, "ok", f"provider={provider_summary}")
     return {
         "ok": True,
         "code": code,
         "provider": prov,
-        "total_steps": 2 if dual_step else 1,
+        "total_steps": total_steps,
         "key_link": sess["short_url"],
         "min_wait_sec": min_wait,
         "expires_at": sess["expires_at"],
     }
 
 
-@app.post("/api/v1/step2/init")
-def init_step2(token: str = Query(..., min_length=10), request: Request = None):
+def _init_checkpoint_step(step: int, token: str, request: Request | None) -> dict:
     ip = get_client_ip(request) if request else "127.0.0.1"
     ip_hash = db.hash_value(ip)
-    session_id = db.verify_step2_token(token)
+    session_id = db.verify_step_token(token, step)
     if not session_id:
-        db.log_event("step2_init", "", ip_hash, "blocked", "invalid_step2_token")
-        raise HTTPException(status_code=403, detail="Token Bước 2 không hợp lệ hoặc đã bị sửa đổi.")
+        db.log_event(f"step{step}_init", "", ip_hash, "blocked", "invalid_step_token")
+        raise HTTPException(status_code=403, detail=f"Token Bước {step} không hợp lệ hoặc đã bị sửa đổi.")
 
     sess = db.get_session_by_id(session_id)
-    if not sess or not sess.get("step2_token") or not hmac.compare_digest(sess["step2_token"], token):
-        db.log_event("step2_init", "", ip_hash, "blocked", "session_not_found")
-        raise HTTPException(status_code=404, detail="Phiên Bước 2 không tồn tại.")
+    if not sess:
+        db.log_event(f"step{step}_init", "", ip_hash, "blocked", "session_not_found")
+        raise HTTPException(status_code=404, detail="Phiên vượt link không tồn tại.")
+
+    steps = db.get_steps(sess)
+    if step < 2 or step > len(steps):
+        db.log_event(f"step{step}_init", sess["client_code"], ip_hash, "blocked", "step_out_of_range")
+        raise HTTPException(status_code=404, detail=f"Bước {step} không tồn tại trong phiên này.")
+
+    cur_entry = steps[step - 1]
+    if not cur_entry.get("token") or not hmac.compare_digest(cur_entry["token"], token):
+        db.log_event(f"step{step}_init", sess["client_code"], ip_hash, "blocked", "token_mismatch")
+        raise HTTPException(status_code=403, detail=f"Token Bước {step} không khớp phiên.")
 
     now = int(time.time())
     if now > sess["expires_at"]:
-        db.log_event("step2_init", sess["client_code"], ip_hash, "blocked", "session_expired")
+        db.log_event(f"step{step}_init", sess["client_code"], ip_hash, "blocked", "session_expired")
         raise HTTPException(status_code=410, detail="Liên kết đã hết hạn, vui lòng tạo lại.")
 
-    if sess.get("step2_verified_at") is None:
-        elapsed = now - sess["created_at"]
-        if elapsed < sess["min_wait_sec"]:
-            remain = sess["min_wait_sec"] - elapsed
-            db.log_event("step2_init", sess["client_code"], ip_hash, "blocked", f"step1_too_fast elapsed={elapsed}s")
+    total_steps = len(steps)
+    for prev_idx in range(step - 1):
+        prev_entry = steps[prev_idx]
+        if prev_entry.get("started_at") is None:
+            db.log_event(f"step{step}_init", sess["client_code"], ip_hash, "blocked", f"skipped_step_{prev_idx+1}")
+            raise HTTPException(status_code=403, detail=f"Bạn chưa hoàn thành Bước {prev_idx + 1}/{total_steps}.")
+
+    if cur_entry.get("started_at") is None:
+        prev_entry = steps[step - 2]
+        elapsed = now - int(prev_entry["started_at"])
+        min_prev = int(prev_entry["min_wait_sec"])
+        if elapsed < min_prev:
+            remain = min_prev - elapsed
+            db.log_event(f"step{step}_init", sess["client_code"], ip_hash, "blocked", f"step{step-1}_too_fast elapsed={elapsed}s")
             raise HTTPException(
                 status_code=429,
-                detail=f"Phát hiện vượt Bước 1 quá nhanh ({elapsed}s < {sess['min_wait_sec']}s). Vui lòng đợi thêm {remain}s rồi tải lại trang.",
+                detail=f"Phát hiện vượt Bước {step - 1} quá nhanh ({elapsed}s < {min_prev}s). Vui lòng đợi thêm {remain}s rồi tải lại trang.",
             )
 
-    step2_prov = os.getenv("AD_PROVIDER_STEP2", "demo").strip().lower()
-    step2_api_tok = os.getenv("AD_API_TOKEN_STEP2", "").strip()
-    step2_tpl = os.getenv("AD_CUSTOM_API_TEMPLATE_STEP2", "").strip()
-
-    if sess.get("step2_short_url"):
+    if cur_entry.get("short_url"):
+        link = cur_entry["short_url"]
         return {
             "ok": True,
-            "provider": step2_prov,
-            "step2_link": sess["step2_short_url"],
+            "step": step,
+            "total_steps": total_steps,
+            "provider": cur_entry["provider"],
+            "min_wait_sec": cur_entry["min_wait_sec"],
+            "next_link": link,
+            "step2_link": link,
         }
 
-    used_prov, step2_url = shorten_ad_link(
-        sess["callback_url"],
-        provider=step2_prov,
-        api_token=step2_api_tok,
-        custom_template=step2_tpl,
+    cfg_steps = _load_ad_steps()
+    cfg = cfg_steps[step - 1] if step - 1 < len(cfg_steps) else {
+        "provider": cur_entry["provider"],
+        "api_token": "",
+        "custom_template": "",
+    }
+    public_base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not public_base and request is not None:
+        public_base = str(request.base_url).rstrip("/")
+    if step < total_steps:
+        next_tok = steps[step]["token"]
+        target_url = f"{public_base}/step?step={step + 1}&token={next_tok}"
+    else:
+        target_url = sess["callback_url"]
+
+    used_prov, next_url = shorten_ad_link(
+        target_url,
+        provider=cfg["provider"],
+        api_token=cfg["api_token"],
+        custom_template=cfg["custom_template"],
     )
-    db.set_step2_ready(session_id, now, step2_url)
-    db.log_event("step2_init", sess["client_code"], ip_hash, "ok", f"provider2={used_prov}")
+    cur_entry["provider"] = used_prov
+    cur_entry["short_url"] = next_url
+    cur_entry["started_at"] = now
+    db.set_steps(session_id, steps)
+    db.log_event(f"step{step}_init", sess["client_code"], ip_hash, "ok", f"provider={used_prov}")
     return {
         "ok": True,
+        "step": step,
+        "total_steps": total_steps,
         "provider": used_prov,
-        "step2_link": step2_url,
+        "min_wait_sec": cur_entry["min_wait_sec"],
+        "next_link": next_url,
+        "step2_link": next_url,
     }
+
+
+@app.post("/api/v1/step/init")
+def init_step_n(
+    step: int = Query(..., ge=2, le=8),
+    token: str = Query(..., min_length=10),
+    request: Request = None,
+):
+    return _init_checkpoint_step(step, token, request)
+
+
+@app.post("/api/v1/step2/init")
+def init_step2(token: str = Query(..., min_length=10), request: Request = None):
+    return _init_checkpoint_step(2, token, request)
 
 
 @app.post("/api/v1/claim")
@@ -356,20 +469,22 @@ def claim_key(token: str = Query(..., min_length=10), request: Request = None):
         db.log_event("claim", sess["client_code"], ip_hash, "blocked", "ip_mismatch")
         raise HTTPException(status_code=403, detail="IP nhận key không khớp với IP tạo phiên.")
 
-    if sess.get("step2_token"):
-        verified_at = sess.get("step2_verified_at")
-        if verified_at is None:
-            db.log_event("claim", sess["client_code"], ip_hash, "blocked", "step1_not_completed")
-            raise HTTPException(status_code=403, detail="Bạn chưa hoàn thành Bước 1/2.")
-        step2_prov = os.getenv("AD_PROVIDER_STEP2", "demo").strip().lower()
-        step2_min = int(os.getenv("DEMO_MIN_WAIT_SECONDS", "3")) if step2_prov == "demo" else int(os.getenv("MIN_STEP2_SECONDS", "15"))
-        elapsed2 = now - verified_at
-        if elapsed2 < step2_min:
-            remain = step2_min - elapsed2
-            db.log_event("claim", sess["client_code"], ip_hash, "blocked", f"step2_too_fast elapsed={elapsed2}s")
+    steps = db.get_steps(sess)
+    if steps:
+        total_steps = len(steps)
+        for s in steps:
+            if s.get("started_at") is None:
+                db.log_event("claim", sess["client_code"], ip_hash, "blocked", f"step{s['step']}_not_completed")
+                raise HTTPException(status_code=403, detail=f"Bạn chưa hoàn thành Bước {s['step']}/{total_steps}.")
+        last = steps[-1]
+        min_last = int(last["min_wait_sec"])
+        elapsed_last = now - int(last["started_at"])
+        if elapsed_last < min_last:
+            remain = min_last - elapsed_last
+            db.log_event("claim", sess["client_code"], ip_hash, "blocked", f"step{last['step']}_too_fast elapsed={elapsed_last}s")
             raise HTTPException(
                 status_code=429,
-                detail=f"Phát hiện vượt Bước 2 quá nhanh ({elapsed2}s < {step2_min}s). Vui lòng đợi thêm {remain}s rồi tải lại trang.",
+                detail=f"Phát hiện vượt Bước {last['step']} quá nhanh ({elapsed_last}s < {min_last}s). Vui lòng đợi thêm {remain}s rồi tải lại trang.",
             )
     else:
         elapsed = now - sess["created_at"]

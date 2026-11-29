@@ -75,7 +75,8 @@ class GateDatabase:
                 issued_key TEXT,
                 step2_token TEXT,
                 step2_short_url TEXT,
-                step2_verified_at INTEGER
+                step2_verified_at INTEGER,
+                steps_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS issued_keys (
@@ -114,6 +115,7 @@ class GateDatabase:
             ("step2_token", "TEXT"),
             ("step2_short_url", "TEXT"),
             ("step2_verified_at", "INTEGER"),
+            ("steps_json", "TEXT"),
         ):
             if col not in existing_cols:
                 self.conn.execute(f"ALTER TABLE ad_sessions ADD COLUMN {col} {col_type}")
@@ -142,24 +144,30 @@ class GateDatabase:
             return None
         return session_id
 
-    def sign_step2_token(self, session_id: str, nonce: str) -> str:
-        msg = f"step2:{session_id}.{nonce}".encode("utf-8")
+    def sign_step_token(self, session_id: str, nonce: str, step: int) -> str:
+        msg = f"step{step}:{session_id}.{nonce}".encode("utf-8")
         sig = hmac.new(self.hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:24]
         return f"{session_id}.{nonce}.{sig}"
 
-    def verify_step2_token(self, token: str) -> Optional[str]:
+    def verify_step_token(self, token: str, step: int) -> Optional[str]:
         parts = token.strip().split(".")
         if len(parts) != 3:
             return None
         session_id, nonce, sig = parts
         expected = hmac.new(
             self.hmac_secret.encode("utf-8"),
-            f"step2:{session_id}.{nonce}".encode("utf-8"),
+            f"step{step}:{session_id}.{nonce}".encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()[:24]
         if not hmac.compare_digest(sig, expected):
             return None
         return session_id
+
+    def sign_step2_token(self, session_id: str, nonce: str) -> str:
+        return self.sign_step_token(session_id, nonce, 2)
+
+    def verify_step2_token(self, token: str) -> Optional[str]:
+        return self.verify_step_token(token, 2)
 
     def set_step2_token(self, session_id: str, step2_token: str) -> None:
         self.conn.execute(
@@ -179,6 +187,38 @@ class GateDatabase:
             (verified_at, step2_short_url, session_id),
         )
         self.conn.commit()
+
+    def set_steps(self, session_id: str, steps: List[Dict[str, Any]]) -> None:
+        step2 = steps[1] if len(steps) >= 2 else None
+        self.conn.execute(
+            """
+            UPDATE ad_sessions
+            SET steps_json = ?,
+                step2_token = COALESCE(?, step2_token),
+                step2_short_url = COALESCE(?, step2_short_url),
+                step2_verified_at = COALESCE(step2_verified_at, ?)
+            WHERE id = ?
+            """,
+            (
+                json.dumps(steps),
+                step2.get("token") if step2 else None,
+                step2.get("short_url") if step2 else None,
+                step2.get("started_at") if step2 else None,
+                session_id,
+            ),
+        )
+        self.conn.commit()
+
+    @staticmethod
+    def get_steps(sess: Dict[str, Any]) -> List[Dict[str, Any]]:
+        raw = sess.get("steps_json")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
 
     def count_recent_ip_sessions(self, ip_hash: str, window_sec: int) -> int:
         cutoff = int(time.time()) - window_sec

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>KT AOV • Bước 2/2 Lấy Key</title>
+  <title>KT AOV • Xác thực Lấy Key</title>
   <style>
     :root { --bg: #0b1020; --card: #151b30; --border: #2a3454; --accent: #6366f1; --text: #f8fafc; --muted: #94a3b8; --ok: #22c55e; --err: #ef4444; }
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -19,44 +19,61 @@
 </head>
 <body>
   <div class="card">
-    <div class="badge">Hoàn thành Bước 1 / 2</div>
-    <h2 style="margin:0 0 8px;">Còn 1 bước nữa để nhận Key 24h</h2>
+    <div id="stepBadge" class="badge">Đang kiểm tra bước...</div>
+    <h2 id="stepHeading" style="margin:0 0 8px;">Đang xác thực liên kết</h2>
     <div id="content">
-      <p class="meta">Đang xác thực Bước 1 và tạo liên kết Bước 2...</p>
+      <p class="meta">Đang xác thực bước trước và tạo liên kết tiếp theo...</p>
     </div>
     <a class="btn-ghost" href="/">← Quay lại trang Get Key</a>
   </div>
   <script>
-    async function initStep2() {
-      const token = new URLSearchParams(window.location.search).get("token") || "";
+    async function initStep() {
+      const params = new URLSearchParams(window.location.search);
+      const step = Math.max(2, parseInt(params.get("step") || "2", 10) || 2);
+      const token = params.get("token") || "";
       const box = document.getElementById("content");
-      if (!token) {
-        box.innerHTML = `<p class="err">Thiếu token xác thực Bước 2 trong URL.</p>`;
-        return;
-      }
+      const badge = document.getElementById("stepBadge");
+      const heading = document.getElementById("stepHeading");
       const escHtml = (val) => String(val ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
+
+      if (!token) {
+        badge.textContent = "Thiếu Token";
+        heading.textContent = "Không thể xác thực";
+        box.innerHTML = `<p class="err">Thiếu token xác thực Bước ${escHtml(step)} trong URL.</p>`;
+        return;
+      }
       try {
-        const r = await fetch(`/api/v1/step2/init?token=${encodeURIComponent(token)}`, { method: "POST" });
+        const r = await fetch(`/api/v1/step/init?step=${encodeURIComponent(step)}&token=${encodeURIComponent(token)}`, { method: "POST" });
         const res = await r.json();
         if (!r.ok) {
-          box.innerHTML = `<p class="err">${escHtml(res.detail || "Không thể tạo liên kết Bước 2.")}</p>`;
+          badge.textContent = `Chờ / Lỗi Bước ${step}`;
+          heading.textContent = "Chưa đủ điều kiện qua bước";
+          box.innerHTML = `<p class="err">${escHtml(res.detail || "Không thể tạo liên kết bước tiếp theo.")}</p>`;
           return;
         }
+        const total = res.total_steps || step;
+        const remainSteps = Math.max(1, total - step + 1);
+        const targetLink = res.next_link || res.step2_link;
+        badge.textContent = `Hoàn thành Bước ${step - 1} / ${total}`;
+        heading.textContent = step >= total
+          ? "Bước cuối cùng để mở khóa Key 24h"
+          : `Còn ${remainSteps} bước nữa để nhận Key 24h`;
         box.innerHTML = `
-          <p class="meta">Bấm nút dưới đây để vượt nốt mã <b>Bước 2/2 (${escHtml(res.provider)})</b> và mở khóa Key:</p>
-          <div class="link-box">${escHtml(res.step2_link)}</div>
-          <a class="btn" href="${escHtml(res.step2_link)}">TIẾP TỤC BƯỚC 2 / 2</a>
+          <p class="meta">Bấm nút dưới đây để vượt <b>Bước ${escHtml(step)}/${escHtml(total)} (${escHtml(res.provider)})</b> • Chờ tối thiểu ${escHtml(res.min_wait_sec)}s:</p>
+          <div class="link-box">${escHtml(targetLink)}</div>
+          <a class="btn" href="${escHtml(targetLink)}">TIẾP TỤC BƯỚC ${escHtml(step)} / ${escHtml(total)}</a>
         `;
       } catch (e) {
+        badge.textContent = "Lỗi mạng";
         box.innerHTML = `<p class="err">Lỗi kết nối server.</p>`;
       }
     }
-    initStep2();
+    initStep();
   </script>
 </body>
 </html>
