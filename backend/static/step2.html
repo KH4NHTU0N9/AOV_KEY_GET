@@ -46,7 +46,12 @@
 
     async function initStep() {
       const params = new URLSearchParams(window.location.search);
-      const step = Math.max(2, parseInt(params.get("step") || "2", 10) || 2);
+      const rawStep = parseInt(params.get("step") || "2", 10);
+      if (rawStep === 1) {
+        window.location.replace("/");
+        return;
+      }
+      const step = Math.max(2, rawStep || 2);
       const token = params.get("token") || "";
       const box = document.getElementById("content");
       const badge = document.getElementById("stepBadge");

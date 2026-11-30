@@ -190,8 +190,9 @@ def test_dual_step_link4m_and_step2_flow(monkeypatch):
         assert body["key_link"] == "https://link4m.net/mock1"
         assert captured[0].startswith("https://link4m.co/api-shorten/v2?api=testtoken4m&url=")
 
-        # Extract step2 token from Link4M target URL
+        # Extract step2 token from Link4M target URL and verify it targets /step on our server (never yeumoney)
         inner_url = unquote(parse_qs(urlparse(captured[0]).query)["url"][0])
+        assert urlparse(inner_url).path == "/step"
         step2_tok = parse_qs(urlparse(inner_url).query)["token"][0]
 
         # Lookup claim token directly from session DB to test anti-skip protection
@@ -305,6 +306,8 @@ def test_four_step_flow_and_antiskip(monkeypatch):
         s4_link = s4.json()["next_link"]
         assert s4_link == "https://link4m.net/mock2"
         assert captured[1].startswith("https://link4m.co/api-shorten/v2?api=tok4&url=")
+        inner4 = unquote(parse_qs(urlparse(captured[1]).query)["url"][0])
+        assert urlparse(inner4).path == "/unlock"
 
         # Claiming immediately after Step 4 fails min wait 429
         assert client.post(f"/api/v1/claim?token={claim_tok}", headers=HEADERS).status_code == 429
@@ -325,3 +328,14 @@ def test_four_step_flow_and_antiskip(monkeypatch):
             os.environ[k] = ""
         os.environ["AD_PROVIDER"] = "demo"
         os.environ["DEMO_MIN_WAIT_SECONDS"] = "2"
+
+
+def test_shortener_rejects_chaining():
+    import pytest
+    import shorteners
+
+    with pytest.raises(ValueError, match="Refusing to wrap shortener domain"):
+        shorteners.shorten_ad_link("https://yeumoney.com/B6o4vwK", provider="link4m", api_token="tok")
+
+    with pytest.raises(ValueError, match="Refusing to wrap shortener domain"):
+        shorteners.shorten_ad_link("https://link4m.com/st?api=1&url=https://a.com", provider="yeumoney", api_token="tok")

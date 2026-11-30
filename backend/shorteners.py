@@ -1,6 +1,40 @@
 import os
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 import httpx
+
+BLOCKED_CHAIN_HOSTS = (
+    "link4m.com",
+    "link4m.co",
+    "link4m.net",
+    "yeumoney.com",
+    "layma.net",
+    "traffic1s.com",
+    "bit.ly",
+    "tinyurl.com",
+    "ouo.io",
+    "exe.io",
+    "shrinkme.io",
+    "123link.pw",
+)
+
+
+def _extract_host(url: str) -> str:
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid target URL scheme or host: {url!r}")
+    host = parsed.netloc.split("@")[-1].split(":")[0].lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def assert_no_shortener_chaining(target_url: str, outer_provider: str = "") -> None:
+    """Reject wrapping one link-shortener URL inside another shortener provider."""
+    host = _extract_host(target_url)
+    for blocked in BLOCKED_CHAIN_HOSTS:
+        if host == blocked or host.endswith("." + blocked):
+            raise ValueError(
+                f"Refusing to wrap shortener domain '{host}' inside '{outer_provider or 'ad'}'; "
+                "must target server intermediate route (/step or /unlock)."
+            )
 
 
 def shorten_ad_link(callback_url: str, provider: str = "", api_token: str = "", custom_template: str = "") -> tuple[str, str]:
@@ -20,6 +54,8 @@ def shorten_ad_link(callback_url: str, provider: str = "", api_token: str = "", 
     prov = (provider or os.getenv("AD_PROVIDER", "demo")).strip().lower()
     token = (api_token or os.getenv("AD_API_TOKEN", "")).strip()
     template = (custom_template or os.getenv("AD_CUSTOM_API_TEMPLATE", "")).strip()
+
+    assert_no_shortener_chaining(callback_url, prov)
 
     if prov == "demo" or not token:
         return "demo", callback_url
