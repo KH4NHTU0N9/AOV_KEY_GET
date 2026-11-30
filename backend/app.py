@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from db import GateDatabase
-from shorteners import shorten_ad_link
+from shorteners import ShortenerUpstreamError, shorten_ad_link
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -147,6 +147,11 @@ def _mint_license_key(client_code: str) -> tuple[str, bool]:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     segs = ["".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3)]
     return f"{DEFAULT_KEY_PREFIX}-{'-'.join(segs)}", False
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -289,12 +294,19 @@ def create_ad_session(body: CreateSessionRequest, request: Request):
         if total_steps > 1
         else callback_url
     )
-    prov, short_url = shorten_ad_link(
-        step1_target,
-        provider=cfg_steps[0]["provider"],
-        api_token=cfg_steps[0]["api_token"],
-        custom_template=cfg_steps[0]["custom_template"],
-    )
+    try:
+        prov, short_url = shorten_ad_link(
+            step1_target,
+            provider=cfg_steps[0]["provider"],
+            api_token=cfg_steps[0]["api_token"],
+            custom_template=cfg_steps[0]["custom_template"],
+        )
+    except (ShortenerUpstreamError, httpx.HTTPError, ValueError, RuntimeError) as exc:
+        db.log_event("create_session", code, ip_hash, "error", f"shortener_failed provider={cfg_steps[0]['provider']}: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail="Không thể tạo liên kết rút gọn từ nhà cung cấp quảng cáo, vui lòng thử lại sau.",
+        )
     min_wait = step_records[0]["min_wait_sec"]
     step_records[0]["provider"] = prov
     step_records[0]["short_url"] = short_url
@@ -399,12 +411,19 @@ def _init_checkpoint_step(step: int, token: str, request: Request | None) -> dic
     else:
         target_url = sess["callback_url"]
 
-    used_prov, next_url = shorten_ad_link(
-        target_url,
-        provider=cfg["provider"],
-        api_token=cfg["api_token"],
-        custom_template=cfg["custom_template"],
-    )
+    try:
+        used_prov, next_url = shorten_ad_link(
+            target_url,
+            provider=cfg["provider"],
+            api_token=cfg["api_token"],
+            custom_template=cfg["custom_template"],
+        )
+    except (ShortenerUpstreamError, httpx.HTTPError, ValueError, RuntimeError) as exc:
+        db.log_event(f"step{step}_init", sess["client_code"], ip_hash, "error", f"shortener_failed provider={cfg['provider']}: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Không thể tạo liên kết Bước {step} từ nhà cung cấp quảng cáo, vui lòng thử lại.",
+        )
     cur_entry["provider"] = used_prov
     cur_entry["short_url"] = next_url
     cur_entry["started_at"] = now
@@ -437,7 +456,7 @@ def init_step2(token: str = Query(..., min_length=10), request: Request = None):
 
 @app.post("/api/v1/claim")
 def claim_key(token: str = Query(..., min_length=10), request: Request = None):
-    ip = get_client_ip(request)
+    ip = get_client_ip(request) if request else "127.0.0.1"
     ip_hash = db.hash_value(ip)
     session_id = db.verify_token_format(token)
     if not session_id:

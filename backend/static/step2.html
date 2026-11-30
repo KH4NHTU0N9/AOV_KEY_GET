@@ -71,7 +71,7 @@
       }
       try {
         const r = await fetch(`/api/v1/step/init?step=${encodeURIComponent(step)}&token=${encodeURIComponent(token)}`, { method: "POST" });
-        const res = await r.json();
+        const res = await r.json().catch(() => ({}));
         if (r.status === 429) {
           const m = String(res.detail || "").match(/đợi thêm\s+(\d+)s/i);
           const waitSec = m ? parseInt(m[1], 10) : 5;

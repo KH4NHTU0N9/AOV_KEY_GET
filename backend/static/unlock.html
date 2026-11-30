@@ -40,7 +40,7 @@
         .replace(/'/g, "&#39;");
       try {
         const r = await fetch(`/api/v1/claim?token=${encodeURIComponent(token)}`, { method: "POST" });
-        const res = await r.json();
+        const res = await r.json().catch(() => ({}));
         if (r.status === 429) {
           const m = String(res.detail || "").match(/đợi thêm\s+(\d+)s/i);
           let waitSec = m ? parseInt(m[1], 10) : 5;
@@ -67,8 +67,17 @@
           <p class="meta" style="margin-top:12px;">Mở game KT AOV (iOS / Android) và dán key để kích hoạt.</p>
         `;
         document.getElementById("copyBtn").addEventListener("click", async () => {
-          await navigator.clipboard.writeText(res.license_key);
-          document.getElementById("copyBtn").textContent = "ĐÃ COPY KEY!";
+          const btn = document.getElementById("copyBtn");
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(res.license_key);
+              btn.textContent = "ĐÃ COPY KEY!";
+              return;
+            }
+          } catch (err) {
+            // Fallback below
+          }
+          btn.textContent = "HÃY BÔI ĐEN KEY ĐỂ COPY";
         });
       } catch (e) {
         box.innerHTML = `<p class="err">Lỗi kết nối server.</p>`;

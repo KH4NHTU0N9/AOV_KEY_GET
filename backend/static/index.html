@@ -188,26 +188,33 @@
     }
 
     async function loadChallenge() {
-      const r = await fetch("/api/v1/challenge");
-      const data = await r.json();
-      challengeState = data;
-      if (data.turnstile_enabled) {
-        const tc = document.getElementById("turnstileContainer");
-        tc.style.display = "block";
-        const s = document.createElement("script");
-        s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=renderTurnstile";
-        s.async = true;
-        document.head.appendChild(s);
-        window.renderTurnstile = () => {
-          window.turnstile.render("#turnstileContainer", {
-            sitekey: data.turnstile_site_key,
-            theme: "dark",
-            callback: (tok) => { turnstileToken = tok; }
-          });
-        };
-      } else {
-        document.getElementById("mathContainer").style.display = "block";
-        document.getElementById("mathQuestion").textContent = data.question;
+      try {
+        const r = await fetch("/api/v1/challenge");
+        if (!r.ok) return;
+        const data = await r.json();
+        challengeState = data;
+        if (data.turnstile_enabled) {
+          const tc = document.getElementById("turnstileContainer");
+          tc.style.display = "block";
+          if (!document.querySelector('script[src*="turnstile/v0/api.js"]')) {
+            const s = document.createElement("script");
+            s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=renderTurnstile";
+            s.async = true;
+            document.head.appendChild(s);
+          }
+          window.renderTurnstile = () => {
+            window.turnstile.render("#turnstileContainer", {
+              sitekey: data.turnstile_site_key,
+              theme: "dark",
+              callback: (tok) => { turnstileToken = tok; }
+            });
+          };
+        } else {
+          document.getElementById("mathContainer").style.display = "block";
+          document.getElementById("mathQuestion").textContent = data.question;
+        }
+      } catch (e) {
+        // Keep challengeState safe on transient load failure
       }
     }
 
@@ -230,11 +237,11 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
         });
-        const res = await r.json();
+        const res = await r.json().catch(() => ({}));
         if (!r.ok) {
           msg.className = "msg err";
           msg.textContent = res.detail || "Không thể tạo liên kết";
-          if (!challengeState.turnstile_enabled) await loadChallenge();
+          if (!challengeState || !challengeState.turnstile_enabled) await loadChallenge();
           return;
         }
         msg.textContent = "";

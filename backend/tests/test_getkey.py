@@ -339,3 +339,218 @@ def test_shortener_rejects_chaining():
 
     with pytest.raises(ValueError, match="Refusing to wrap shortener domain"):
         shorteners.shorten_ad_link("https://link4m.com/st?api=1&url=https://a.com", provider="yeumoney", api_token="tok")
+
+    # Trailing DNS dot and IPv6/subdomain normalization
+    with pytest.raises(ValueError, match="Refusing to wrap shortener domain"):
+        shorteners.shorten_ad_link("https://yeumoney.com./B6o4vwK", provider="link4m", api_token="tok")
+    assert shorteners._extract_host("https://[::1]:8010/unlock") == "::1"
+
+
+def test_health_endpoint():
+    r = client.get("/health")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok"}
+
+
+def test_db_concurrent_operations(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from db import GateDatabase
+
+    conc_db = GateDatabase(tmp_path / "conc_db")
+    now = int(time.time())
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        # 20 concurrent consume_challenge_atomic on same cid -> exactly 1 succeeds
+        challenge_results = list(
+            pool.map(lambda _: conc_db.consume_challenge_atomic("shared-cid", now + 600), range(20))
+        )
+        assert sum(1 for ok in challenge_results if ok) == 1
+
+        # 24 concurrent create_session + set_steps + get_session_by_id + log_event + stats
+        def _run_session_ops(idx: int) -> str:
+            sid = f"sess-{idx:02d}"
+            tok = conc_db.sign_token(sid, f"nonce-{idx:02d}")
+            conc_db.create_session(
+                session_id=sid,
+                claim_token=tok,
+                client_code=f"code-{idx:02d}",
+                ip_hash=f"ip-{idx % 4}",
+                ua_hash="ua-hash",
+                provider="demo",
+                short_url=f"http://localhost/unlock?token={tok}",
+                callback_url=f"http://localhost/unlock?token={tok}",
+                min_wait_sec=1,
+            )
+            conc_db.set_steps(sid, [{"step": 1, "provider": "demo", "min_wait_sec": 1, "started_at": now}])
+            loaded = conc_db.get_session_by_id(sid)
+            assert loaded is not None and loaded["id"] == sid
+            conc_db.log_event("conc_test", f"code-{idx:02d}", "ip-0", "ok", "concurrent")
+            conc_db.stats()
+            return sid
+
+        sids = list(pool.map(_run_session_ops, range(24)))
+        assert len(sids) == 24
+        assert conc_db.stats()["sessions_total"] == 24
+
+        # 16 concurrent reserve_claim_atomic on one session -> exactly 1 succeeds
+        claim_results = list(
+            pool.map(lambda _: conc_db.reserve_claim_atomic("sess-00", int(time.time())), range(16))
+        )
+        assert sum(1 for ok in claim_results if ok) == 1
+
+
+def test_shortener_upstream_errors_return_502_json(monkeypatch):
+    import json
+    import httpx
+    import pytest
+    import shorteners
+
+    secret_token = "secret-tok-123"
+
+    def _make_client_cls(behavior):
+        class _FailClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                return behavior(url)
+
+        return _FailClient
+
+    # Mode 1: ReadTimeout
+    def _timeout_behavior(url):
+        raise httpx.ReadTimeout("timeout", request=httpx.Request("GET", url))
+
+    # Mode 2: HTTP 503
+    def _http_503_behavior(url):
+        req = httpx.Request("GET", url)
+        resp = httpx.Response(503, request=req, text="Service Unavailable")
+
+        class _R:
+            def raise_for_status(self):
+                raise httpx.HTTPStatusError("503", request=req, response=resp)
+
+            def json(self):
+                return {}
+
+        return _R()
+
+    # Mode 3: Invalid non-JSON body
+    def _bad_json_behavior(url):
+        class _R:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                raise json.JSONDecodeError("Expecting value", "<html>bad</html>", 0)
+
+        return _R()
+
+    # Mode 4: Non-dict JSON
+    def _nondict_json_behavior(url):
+        class _R:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return ["unexpected-list"]
+
+        return _R()
+
+    # Mode 5: Non-http short_url / javascript: URI
+    def _bad_url_behavior(url):
+        class _R:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"shortenedUrl": "javascript:alert(1)"}
+
+        return _R()
+
+    monkeypatch.setenv("AD_PROVIDER", "link4m")
+    monkeypatch.setenv("AD_API_TOKEN", secret_token)
+    monkeypatch.setenv("AD_PROVIDER_STEP2", "")
+
+    for behavior in (
+        _timeout_behavior,
+        _http_503_behavior,
+        _bad_json_behavior,
+        _nondict_json_behavior,
+        _bad_url_behavior,
+    ):
+        monkeypatch.setattr(shorteners.httpx, "Client", _make_client_cls(behavior))
+        ch = client.get("/api/v1/challenge", headers=HEADERS).json()
+        r = client.post(
+            "/api/v1/sessions",
+            headers=HEADERS,
+            json={
+                "code": "upstream-502-step1",
+                "challenge_id": ch["challenge_id"],
+                "challenge_answer": _solve_math(ch["question"]),
+                "challenge_sig": ch["challenge_sig"],
+            },
+        )
+        assert r.status_code == 502
+        body = r.json()
+        assert "detail" in body and body["detail"]
+        assert secret_token not in r.text
+
+    # Step 2 upstream failure + clean DB + retry recovery
+    monkeypatch.setenv("AD_PROVIDER", "demo")
+    monkeypatch.setenv("AD_API_TOKEN", "")
+    monkeypatch.setenv("AD_PROVIDER_STEP2", "link4m")
+    monkeypatch.setenv("AD_API_TOKEN_STEP2", secret_token)
+    monkeypatch.setenv("DEMO_MIN_WAIT_SECONDS", "1")
+
+    ch = client.get("/api/v1/challenge", headers=HEADERS).json()
+    s1 = client.post(
+        "/api/v1/sessions",
+        headers=HEADERS,
+        json={
+            "code": "upstream-502-step2",
+            "challenge_id": ch["challenge_id"],
+            "challenge_answer": _solve_math(ch["question"]),
+            "challenge_sig": ch["challenge_sig"],
+        },
+    )
+    assert s1.status_code == 200
+    step2_url = s1.json()["key_link"]
+    step2_tok = step2_url.split("token=")[1]
+    sid = gate_app.db.verify_step_token(step2_tok, 2)
+    assert sid is not None
+
+    time.sleep(1.2)
+    monkeypatch.setattr(shorteners.httpx, "Client", _make_client_cls(_http_503_behavior))
+    s2_fail = client.post(f"/api/v1/step/init?step=2&token={step2_tok}", headers=HEADERS)
+    assert s2_fail.status_code == 502
+    assert "detail" in s2_fail.json()
+    assert secret_token not in s2_fail.text
+
+    # DB step 2 must remain unstarted so user can retry cleanly
+    sess_after_fail = gate_app.db.get_session_by_id(sid)
+    steps_after_fail = gate_app.db.get_steps(sess_after_fail)
+    assert steps_after_fail[1]["started_at"] is None
+    assert steps_after_fail[1]["short_url"] is None
+
+    # Retry succeeds once upstream recovers
+    def _ok_behavior(url):
+        class _R:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"shortenedUrl": "https://link4m.net/recovered-step2"}
+
+        return _R()
+
+    monkeypatch.setattr(shorteners.httpx, "Client", _make_client_cls(_ok_behavior))
+    s2_ok = client.post(f"/api/v1/step/init?step=2&token={step2_tok}", headers=HEADERS)
+    assert s2_ok.status_code == 200
+    assert s2_ok.json()["next_link"] == "https://link4m.net/recovered-step2"

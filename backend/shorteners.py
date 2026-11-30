@@ -2,6 +2,11 @@ import os
 from urllib.parse import quote_plus, urlparse
 import httpx
 
+
+class ShortenerUpstreamError(RuntimeError):
+    """Raised when an upstream ad-shortener fails, times out, or returns invalid data."""
+
+
 BLOCKED_CHAIN_HOSTS = (
     "link4m.com",
     "link4m.co",
@@ -22,7 +27,9 @@ def _extract_host(url: str) -> str:
     parsed = urlparse((url or "").strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Invalid target URL scheme or host: {url!r}")
-    host = parsed.netloc.split("@")[-1].split(":")[0].lower()
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError(f"Invalid target URL scheme or host: {url!r}")
     return host[4:] if host.startswith("www.") else host
 
 
@@ -79,20 +86,38 @@ def shorten_ad_link(callback_url: str, provider: str = "", api_token: str = "", 
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "application/json, text/plain, */*",
     }
-    with httpx.Client(timeout=12.0, follow_redirects=True, headers=headers) as client:
-        resp = client.get(api_url)
-        resp.raise_for_status()
-        data = resp.json()
+    try:
+        with httpx.Client(timeout=12.0, follow_redirects=True, headers=headers) as client:
+            resp = client.get(api_url)
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.TimeoutException as exc:
+        raise ShortenerUpstreamError(f"Ad provider {prov} request timed out") from exc
+    except httpx.HTTPStatusError as exc:
+        raise ShortenerUpstreamError(
+            f"Ad provider {prov} returned HTTP {exc.response.status_code}"
+        ) from exc
+    except httpx.RequestError as exc:
+        raise ShortenerUpstreamError(
+            f"Ad provider {prov} network error ({type(exc).__name__})"
+        ) from exc
+    except ValueError as exc:
+        raise ShortenerUpstreamError(f"Ad provider {prov} returned invalid JSON") from exc
 
-    short_url = (
-        data.get("shortenedUrl")
-        or data.get("shortened_url")
-        or data.get("short_url")
-        or data.get("url")
-        or data.get("html")
-        or ""
-    ).strip()
+    if not isinstance(data, dict):
+        raise ShortenerUpstreamError(
+            f"Ad provider {prov} returned non-object JSON payload"
+        )
 
-    if not short_url or not short_url.startswith("http"):
-        raise RuntimeError(f"Ad provider {prov} returned unexpected payload: {data}")
+    short_url = ""
+    for key in ("shortenedUrl", "shortened_url", "short_url", "url", "html"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            short_url = val.strip()
+            break
+
+    if not short_url or not short_url.startswith(("http://", "https://")):
+        raise ShortenerUpstreamError(
+            f"Ad provider {prov} returned unexpected payload (keys={list(data.keys())})"
+        )
     return prov, short_url
