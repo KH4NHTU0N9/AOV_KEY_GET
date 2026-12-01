@@ -24,7 +24,7 @@
     <div id="content">
       <p class="meta">Đang xác thực bước trước và tạo liên kết tiếp theo...</p>
     </div>
-    <a class="btn-ghost" href="/">← Quay lại trang Get Key</a>
+    <a class="btn-ghost" href="/get-key/">← Quay lại trang Get Key</a>
   </div>
   <script>
     function runCountdown(seconds, onTick, onDone) {
@@ -48,7 +48,7 @@
       const params = new URLSearchParams(window.location.search);
       const rawStep = parseInt(params.get("step") || "2", 10);
       if (rawStep === 1) {
-        window.location.replace("/");
+        window.location.replace("/get-key/");
         return;
       }
       const step = Math.max(2, rawStep || 2);
